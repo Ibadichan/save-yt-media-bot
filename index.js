@@ -1,6 +1,6 @@
 import 'dotenv/config';
 
-import { createReadStream, existsSync } from 'fs';
+import { createReadStream, existsSync, copyFileSync } from 'fs';
 import { unlink, stat, readdir } from 'fs/promises';
 import { join } from 'path';
 import { tmpdir } from 'os';
@@ -48,7 +48,16 @@ const WALLETS = {
 const DONATE_CARD = '5188 9402 9700 6058 (Daria Mafteuta)';
 const DONATE_CARD_PMR = '9104 0122 2368 9523 (IVAN BADICEAN)';
 
-const COOKIES_FILE = process.env.COOKIES_FILE ?? 'cookies.txt';
+// yt-dlp treats --cookies as a read-write cookie jar: it overwrites this file with
+// whatever Set-Cookie headers it sees, which silently degrades an authenticated
+// session into an anonymous one over time. Keep the deployed file as a read-only
+// source of truth and let yt-dlp mutate a disposable copy instead.
+const COOKIES_SOURCE_FILE = process.env.COOKIES_FILE ?? 'cookies.txt';
+const COOKIES_FILE = join(tmpdir(), 'yt-dlp-cookies.txt');
+if (existsSync(COOKIES_SOURCE_FILE)) {
+  copyFileSync(COOKIES_SOURCE_FILE, COOKIES_FILE);
+  console.log('Cookies loaded from', COOKIES_SOURCE_FILE, '->', COOKIES_FILE);
+}
 
 function buildYtdlpArgs(extraArgs = [], url = null) {
   const args = ['--no-check-certificates', '--js-runtimes', `node:${process.execPath}`, '--remote-components', 'ejs:github'];
