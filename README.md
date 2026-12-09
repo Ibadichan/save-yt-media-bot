@@ -134,10 +134,17 @@ docker compose restart bot
 docker compose logs bot | grep "yt-dlp version"
 ```
 
-Чтобы обновлялся сам, можно перезапускать бота каждую ночь (`crontab -e` у deployer):
+Кроме того, cron каждую ночь обновляет yt-dlp прямо внутри работающего контейнера — без
+рестарта, бот не падает и текущие скачивания не обрываются (`crontab -e` у deployer):
 
 ```
-0 4 * * * docker restart tiktok-zoomer-ok-bot
+0 4 * * * (date; docker exec tiktok-zoomer-ok-bot pip install --no-cache-dir --quiet --upgrade --pre "yt-dlp[default,curl-cffi]" && docker exec tiktok-zoomer-ok-bot yt-dlp --version) >> /home/deployer/data/yt-dlp-update.log 2>&1
+```
+
+Проверить, что cron отработал:
+
+```bash
+tail /home/deployer/data/yt-dlp-update.log
 ```
 
 Плагин `bgutil-ytdlp-pot-provider` намеренно **не** обновляется автоматически: его версия
@@ -148,7 +155,9 @@ docker compose logs bot | grep "yt-dlp version"
 
 ```bash
 # Проверить, что YouTube отдаёт видео через WARP — должно напечатать название ролика
+# (те же флаги, что передаёт бот: без --js-runtimes yt-dlp не проходит проверки YouTube)
 docker compose exec bot yt-dlp -4 --proxy socks5://warp:1080 --cookies /tmp/yt-dlp-cookies.txt \
+  --js-runtimes node:/usr/local/bin/node --remote-components ejs:github \
   --extractor-args "youtubepot-bgutilhttp:base_url=http://bgutil-provider:4416" \
   --print title "https://www.youtube.com/watch?v=jNQXAC9IVRw"
 
