@@ -22,6 +22,7 @@ const translations = {
       file_too_large:
         "The file is too large for Telegram (max 2 GB). Try a lower quality.",
       video_too_long: "Video is too long. Max allowed duration:",
+      download_timeout: "Download took too long and was stopped. Try a lower quality or audio only.",
     },
     quality_select: {
       label: "Select quality:",
@@ -97,6 +98,7 @@ const translations = {
       file_too_large:
         "Файл слишком большой для Telegram (макс. 2 ГБ). Попробуй качество ниже.",
       video_too_long: "Видео слишком длинное. Максимальная длительность:",
+      download_timeout: "Скачивание заняло слишком много времени и было остановлено. Попробуй качество пониже или только аудио.",
     },
     quality_select: {
       label: "Выберите качество:",

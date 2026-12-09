@@ -151,6 +151,10 @@ function hasAudioTrack(info) {
 
 const MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB — Telegram local Bot API limit
 
+// An hour-long 1080p video through WARP doesn't fit in 10 minutes;
+// MAX_VIDEO_DURATION_MIN (60) is the real cap on how long a download can get.
+const DOWNLOAD_TIMEOUT_MS = 30 * 60_000;
+
 function estimateVideoSize(info, qualityLabel) {
   const height = qualityLabel === 'best' ? Infinity : parseInt(qualityLabel);
   const formats = info.formats ?? [];
@@ -229,7 +233,7 @@ async function downloadVideoAudio(url, qualityLabel) {
   ], url);
 
   try {
-    await execFileAsync(YTDLP_PATH, args, { timeout: 10 * 60_000, maxBuffer: 10 * 1024 * 1024 });
+    await execFileAsync(YTDLP_PATH, args, { timeout: DOWNLOAD_TIMEOUT_MS, maxBuffer: 10 * 1024 * 1024 });
   } catch (err) {
     await cleanupTmpPrefix(dir, basename);
     throw err;
@@ -281,7 +285,7 @@ async function downloadAudioOnly(url) {
 
   let stdout;
   try {
-    ({ stdout } = await execFileAsync(YTDLP_PATH, args, { timeout: 10 * 60_000, maxBuffer: 10 * 1024 * 1024 }));
+    ({ stdout } = await execFileAsync(YTDLP_PATH, args, { timeout: DOWNLOAD_TIMEOUT_MS, maxBuffer: 10 * 1024 * 1024 }));
   } catch (err) {
     await cleanupTmpPrefix(dir, basename);
     throw err;
@@ -479,7 +483,9 @@ async function processMedia(ctx, quality, type = 'video+audio', sourceMsg = null
       record(video, { status: 'error', error: errorReason(error), fileSize, durationMs: Date.now() - startedAt });
       const msg = error.error_code === 413
         ? translations[lang].errors.file_too_large
-        : `${translations[lang].status.error} (${errorBrief(error)})`;
+        : error.killed
+          ? translations[lang].errors.download_timeout
+          : `${translations[lang].status.error} (${errorBrief(error)})`;
       await ctx.reply(msg);
     } finally {
       if (outputPath) await unlink(outputPath).catch(() => {});

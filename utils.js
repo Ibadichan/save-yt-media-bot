@@ -59,9 +59,16 @@ export function getPlatform(url) {
 }
 
 // Last meaningful line of a yt-dlp / Telegram error, as shown to the user.
+// execFile's message starts with "Command failed: <full yt-dlp command>"; when
+// stderr is empty (e.g. killed on timeout) that line is all there is, and it's
+// noise for the user, so it never makes it into the brief.
 export function errorBrief(error) {
+  if (error.killed) return 'timeout';
   const stderr = (error.stderr ?? '').trim();
-  return (stderr || (error.message ?? '')).split('\n').filter((l) => l.trim()).at(-1)?.slice(0, 200) ?? '';
+  return (stderr || (error.message ?? ''))
+    .split('\n')
+    .filter((l) => l.trim() && !l.startsWith('Command failed:'))
+    .at(-1)?.slice(0, 200) || `exit code ${error.code ?? '?'}`;
 }
 
 // Same reason, stripped of the per-video parts so /stats can group by it:

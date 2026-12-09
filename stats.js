@@ -143,7 +143,7 @@ export function buildStatsText(now = Date.now()) {
     `Заблокировали бота: ${u.blocked ?? 0}`,
     '',
     '<b>24ч / 7д</b>',
-    `🔗 Ссылок: ${d1.links} / ${d7.links}, не нашлось: ${d1.linkErrors} / ${d7.linkErrors}`,
+    `🔗 Ссылок: ${d1.links} / ${d7.links}, из них ошибок до выбора качества: ${d1.linkErrors} / ${d7.linkErrors}`,
     `⬇️ Скачано: ${d1.ok} / ${d7.ok} (видео ${d7.video}, аудио ${d7.audio} за 7д)`,
     `❌ Ошибки скачивания: ${d1.errors} (${pct(d1.errors, d1.ok + d1.errors)}) / ${d7.errors} (${pct(d7.errors, d7.ok + d7.errors)})`,
     `🚫 Отклонено (длина/размер): ${d1.rejected} / ${d7.rejected}`,
