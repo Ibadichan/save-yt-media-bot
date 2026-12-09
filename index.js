@@ -158,8 +158,27 @@ function estimateVideoSize(info, qualityLabel) {
   return (videoSize ?? 0) + (audioSize ?? 0);
 }
 
+// Telegram fetches photo URLs itself and only reliably accepts JPEG/PNG; yt-dlp's
+// top pick is often WebP (i.ytimg.com/vi_webp/...), which Telegram rejects with
+// "wrong type of the web page content". info.thumbnails is sorted worst-to-best.
 function getBestThumbnailUrl(info) {
-  return info.thumbnail ?? null;
+  const jpegOrPng = (info.thumbnails ?? [])
+    .filter((t) => t.url && /\.(jpe?g|png)(\?|$)/i.test(t.url))
+    .at(-1);
+  return jpegOrPng?.url ?? info.thumbnail ?? null;
+}
+
+// A thumbnail is decoration: if Telegram can't use it, send the same message as text
+// rather than failing the whole request.
+async function replyWithOptionalPhoto(ctx, photoUrl, text, extra = {}) {
+  if (photoUrl) {
+    try {
+      return await ctx.replyWithPhoto(photoUrl, { ...extra, caption: text });
+    } catch (e) {
+      console.error('Failed to send thumbnail, falling back to text:', e.description ?? e.message);
+    }
+  }
+  return ctx.reply(text, extra);
 }
 
 async function cleanupTmpPrefix(dir, basename) {
@@ -371,11 +390,7 @@ async function processMedia(ctx, quality, type = 'video+audio', sourceMsg = null
 
     const loadingCaption = `⏳ ${translations[lang].status.downloading}`;
     try {
-      if (thumbnailUrl) {
-        infoMsg = await ctx.replyWithPhoto(thumbnailUrl, { caption: loadingCaption });
-      } else {
-        infoMsg = await ctx.reply(loadingCaption);
-      }
+      infoMsg = await replyWithOptionalPhoto(ctx, thumbnailUrl, loadingCaption);
     } catch (e) {
       console.error('Failed to send loading message:', e);
     }
@@ -699,11 +714,7 @@ bot.on('message', async (ctx) => {
     const keyboard = buildQualityKeyboard(lang, qualityLabels, audioAvailable);
 
     await deleteSearchingMsg();
-    if (thumbnailUrl) {
-      await ctx.replyWithPhoto(thumbnailUrl, { caption, parse_mode: 'HTML', reply_markup: keyboard });
-    } else {
-      await ctx.reply(caption, { parse_mode: 'HTML', reply_markup: keyboard });
-    }
+    await replyWithOptionalPhoto(ctx, thumbnailUrl, caption, { parse_mode: 'HTML', reply_markup: keyboard });
   } catch (error) {
     await deleteSearchingMsg();
     console.error(error);
