@@ -605,37 +605,47 @@ function findCachedOptions(video, qualityLabels) {
 
 const hasCachedOptions = (cached) => cached.qualities.size > 0 || cached.audio;
 
+// Up to 4 buttons per row.
+function chunkRows(buttons) {
+  const rows = [];
+  for (let i = 0; i < buttons.length; i += 4) rows.push(buttons.slice(i, i + 4));
+  return rows;
+}
+
+// Cached (⚡) options go first, on their own row, and aren't repeated below;
+// the rest of the keyboard is laid out exactly as without a cache.
 function buildQualityKeyboard(lang, qualityLabels, audioAvailable, showAll = false, cached = NO_CACHE) {
-  const keyboard = new InlineKeyboard();
   const options = translations[lang].quality_select.options;
+  const btn = (text, value) => InlineKeyboard.text(text, `dl:${value}`);
+  const rows = [];
+
+  const instant = [];
+  if (qualityLabels.length === 0 && cached.qualities.has('best')) instant.push(btn(`⚡ ${options.best}`, 'best'));
+  for (const q of qualityLabels) {
+    if (cached.qualities.has(q)) instant.push(btn(`⚡ ${q}`, q));
+  }
+  if (audioAvailable && cached.audio) instant.push(btn(options.audio_instant, 'audio'));
+  rows.push(...chunkRows(instant));
+
   const mainLabels = MAIN_RESOLUTIONS
     .map((res) => qualityLabels.find((l) => parseInt(l) === res))
     .filter(Boolean);
-  // Cached qualities stay visible even if they'd normally hide under "Other".
-  const collapsedLabels = qualityLabels.filter((l) => mainLabels.includes(l) || cached.qualities.has(l));
-  const hiddenCount = qualityLabels.length - collapsedLabels.length;
-  const toShow = (showAll || mainLabels.length === 0) ? qualityLabels : collapsedLabels;
-  const icon = (q) => (cached.qualities.has(q) ? '⚡' : '🎬');
+  const notCached = (q) => !cached.qualities.has(q);
+  const collapsed = !showAll && mainLabels.length > 0;
+  const toShow = (collapsed ? mainLabels : qualityLabels).filter(notCached);
 
-  if (toShow.length === 0) {
+  if (qualityLabels.length === 0) {
     // No quality info available (e.g. some platforms) — offer a single download button
-    keyboard.text(`${icon('best')} ${options.best}`, 'dl:best');
+    if (notCached('best')) rows.push([btn(`🎬 ${options.best}`, 'best')]);
   } else {
-    toShow.forEach((label, i) => {
-      if (i > 0 && i % 4 === 0) keyboard.row();
-      keyboard.text(`${icon(label)} ${label}`, `dl:${label}`);
-    });
-
-    if (!showAll && mainLabels.length > 0 && hiddenCount > 0) {
-      keyboard.row().text(options.other, 'dl:more');
-    }
+    rows.push(...chunkRows(toShow.map((q) => btn(`🎬 ${q}`, q))));
+    const hidden = qualityLabels.filter((q) => !mainLabels.includes(q) && notCached(q));
+    if (collapsed && hidden.length > 0) rows.push([btn(options.other, 'more')]);
   }
 
-  if (audioAvailable) {
-    keyboard.row().text(cached.audio ? options.audio_instant : options.audio, 'dl:audio');
-  }
+  if (audioAvailable && !cached.audio) rows.push([btn(options.audio, 'audio')]);
 
-  return keyboard;
+  return InlineKeyboard.from(rows);
 }
 
 bot.callbackQuery(/^dl:/, async (ctx) => {
