@@ -368,9 +368,19 @@ bot.api.config.use(async (prev, method, payload, signal) => {
   return res;
 });
 
+// Blocking the bot isn't activity: don't let it bump last_seen_at (DAU/retention).
+const isBlockUpdate = (ctx) => ctx.myChatMember?.new_chat_member.status === 'kicked';
+
 bot.use((ctx, next) => {
-  if (ctx.from && !ctx.from.is_bot) touchUser(ctx.from);
+  if (ctx.from && !ctx.from.is_bot && !isBlockUpdate(ctx)) touchUser(ctx.from);
   return next();
+});
+
+// The bot only ever replies, so a user who blocked it rarely triggers a 403;
+// Telegram reports the block itself via my_chat_member. Unblocking arrives as
+// status 'member' and is handled by touchUser above (it resets blocked_bot).
+bot.on('my_chat_member', (ctx) => {
+  if (ctx.chat.type === 'private' && isBlockUpdate(ctx)) markBlocked(ctx.from.id);
 });
 
 async function processMedia(ctx, quality, type = 'video+audio', sourceMsg = null) {

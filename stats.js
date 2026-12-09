@@ -92,6 +92,55 @@ function topBy(column, since, limit) {
   `).all(since, limit);
 }
 
+// Per platform: links sent, links that failed before the quality choice,
+// files delivered. Counting links (not just successes) shows demand for
+// platforms that currently fail, e.g. Instagram without cookies.
+function platformStats(since, limit) {
+  return db.prepare(`
+    SELECT
+      platform,
+      SUM(type = 'info')                                  AS links,
+      SUM(type = 'info' AND status = 'error')             AS link_errors,
+      SUM(type IN ('video', 'audio') AND status = 'ok')   AS ok
+    FROM downloads
+    WHERE created_at >= ?
+    GROUP BY platform
+    ORDER BY links DESC, ok DESC
+    LIMIT ?
+  `).all(since, limit);
+}
+
+function topLanguages(limit) {
+  return db.prepare(`
+    SELECT COALESCE(language_code, '?') AS key, COUNT(*) AS n
+    FROM users
+    GROUP BY key
+    ORDER BY n DESC
+    LIMIT ?
+  `).all(limit);
+}
+
+// How many successful downloads one user makes in one (UTC) day, bucketed:
+// the basis for a free-tier daily limit. Unit is a "user-day" pair.
+function perUserDay(since) {
+  return db.prepare(`
+    WITH per AS (
+      SELECT user_id, date(created_at / 1000, 'unixepoch') AS day, COUNT(*) AS n
+      FROM downloads
+      WHERE created_at >= ? AND status = 'ok' AND type IN ('video', 'audio')
+      GROUP BY user_id, day
+    )
+    SELECT
+      COUNT(*)                  AS total,
+      SUM(n = 1)                AS b1,
+      SUM(n BETWEEN 2 AND 5)    AS b2_5,
+      SUM(n BETWEEN 6 AND 10)   AS b6_10,
+      SUM(n > 10)               AS b11,
+      MAX(n)                    AS max
+    FROM per
+  `).get(since);
+}
+
 function topErrors(since, limit) {
   return db.prepare(`
     SELECT error, COUNT(*) AS n
@@ -119,12 +168,22 @@ function joinTop(rows) {
   return rows.map(({ key, n }) => `${escapeHtml(key ?? '—')} ${n}`).join(' · ') || '—';
 }
 
+function joinTopPct(rows, total) {
+  return rows.map(({ key, n }) => `${escapeHtml(key)} ${pct(n, total)}`).join(' · ') || '—';
+}
+
+function bucket(n, total) {
+  return `${n ?? 0} (${pct(n ?? 0, total)})`;
+}
+
 export function buildStatsText(now = Date.now()) {
   const u = userStats(now);
   const r = retention(now);
   const d1 = downloadCounts(now - DAY);
   const d7 = downloadCounts(now - 7 * DAY);
-  const platforms = topBy('platform', now - 7 * DAY, 8);
+  const platforms = platformStats(now - 7 * DAY, 8);
+  const languages = topLanguages(8);
+  const pud = perUserDay(now - 7 * DAY);
   const qualities = topBy(`CASE WHEN type = 'audio' THEN 'audio' ELSE COALESCE(quality, 'best') END`, now - 7 * DAY, 8);
   const errors = topErrors(now - 7 * DAY, 5);
   const s = starsStats(now);
@@ -148,8 +207,19 @@ export function buildStatsText(now = Date.now()) {
     `❌ Ошибки скачивания: ${d1.errors} (${pct(d1.errors, d1.ok + d1.errors)}) / ${d7.errors} (${pct(d7.errors, d7.ok + d7.errors)})`,
     `🚫 Отклонено (длина/размер): ${d1.rejected} / ${d7.rejected}`,
     '',
-    `<b>Платформы (7д):</b> ${joinTop(platforms)}`,
+    '<b>Платформы (7д):</b> ссылок / ошибок до выбора качества / скачано',
+    ...(platforms.length
+      ? platforms.map((p) => `• ${escapeHtml(p.platform)}: ${p.links} / ${p.link_errors} / ${p.ok}`)
+      : ['—']),
     `<b>Качество (7д):</b> ${joinTop(qualities)}`,
+    '',
+    '<b>Скачиваний у человека за день (7д):</b>',
+    pud.total
+      ? `1 — ${bucket(pud.b1, pud.total)} · 2–5 — ${bucket(pud.b2_5, pud.total)} · 6–10 — ${bucket(pud.b6_10, pud.total)} · 11+ — ${bucket(pud.b11, pud.total)}, макс ${pud.max}`
+      : '—',
+    `<i>доля пар «человек + день» (по UTC), всего ${pud.total}</i>`,
+    '',
+    `🌐 <b>Языки:</b> ${joinTopPct(languages, u.total)}`,
     '',
     '<b>Топ ошибок (7д):</b>',
     ...(errors.length
