@@ -21,7 +21,7 @@ RUN corepack enable && pnpm install --frozen-lockfile --prod
 
 COPY . .
 
-RUN mkdir -p /app/logs && chown -R node:node /app/logs
+RUN mkdir -p /app/logs /app/db && chown -R node:node /app/logs /app/db
 
 ENV NODE_ENV=production
 

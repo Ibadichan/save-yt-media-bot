@@ -7,11 +7,14 @@ services:
     environment:
       # YouTube blocks the VPS's datacenter IP; Cloudflare's WARP IPs usually pass.
       YTDLP_PROXY: socks5://warp:1080
+      # A directory, not a single file: WAL mode keeps bot.db-wal and bot.db-shm next to it.
+      DB_PATH: /app/db/bot.db
     ports:
       - "127.0.0.1:3000:3000"
     volumes:
       - ../data/cookies.txt:/app/cookies.txt:ro
       - ../data/logs:/app/logs
+      - ../data/db:/app/db
     depends_on:
       telegram-bot-api:
         condition: service_started

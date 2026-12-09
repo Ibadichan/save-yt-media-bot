@@ -1,0 +1,162 @@
+import { DatabaseSync } from 'node:sqlite';
+import { mkdirSync } from 'fs';
+import { dirname } from 'path';
+
+export const DB_PATH = process.env.DB_PATH ?? 'bot.db';
+
+mkdirSync(dirname(DB_PATH), { recursive: true });
+
+export const db = new DatabaseSync(DB_PATH);
+
+// WAL: readers (/stats, backups) don't block the writer.
+// busy_timeout: wait instead of failing while a backup holds a lock.
+db.exec(`
+  PRAGMA journal_mode = WAL;
+  PRAGMA synchronous = NORMAL;
+  PRAGMA foreign_keys = ON;
+  PRAGMA busy_timeout = 5000;
+`);
+
+// Each entry upgrades the schema by one version (PRAGMA user_version).
+// Append new migrations; never edit ones that have already shipped.
+const MIGRATIONS = [
+  `
+  CREATE TABLE users (
+    id             INTEGER PRIMARY KEY,   -- Telegram user id
+    username       TEXT,
+    first_name     TEXT,
+    language_code  TEXT,
+    created_at     INTEGER NOT NULL,      -- unix ms
+    last_seen_at   INTEGER NOT NULL,
+    download_count INTEGER NOT NULL DEFAULT 0,
+    blocked_bot    INTEGER NOT NULL DEFAULT 0,
+    referred_by    INTEGER,
+    premium_until  INTEGER
+  );
+
+  CREATE TABLE downloads (
+    id           INTEGER PRIMARY KEY,
+    user_id      INTEGER NOT NULL REFERENCES users(id),
+    url          TEXT NOT NULL,
+    platform     TEXT NOT NULL,           -- youtube / tiktok / instagram / x / <hostname>
+    video_id     TEXT,                    -- info.id from yt-dlp
+    type         TEXT NOT NULL,           -- info (link lookup, before quality choice) / video / audio
+    quality      TEXT,                    -- 720p / best / ...; NULL for audio and info
+    status       TEXT NOT NULL,           -- ok / error / rejected (too long, too large)
+    error        TEXT,
+    file_size    INTEGER,
+    from_cache   INTEGER NOT NULL DEFAULT 0,
+    duration_ms  INTEGER,
+    created_at   INTEGER NOT NULL
+  );
+  CREATE INDEX downloads_created_at ON downloads(created_at);
+  CREATE INDEX downloads_user ON downloads(user_id);
+
+  CREATE TABLE payments (
+    id                 INTEGER PRIMARY KEY,
+    user_id            INTEGER NOT NULL REFERENCES users(id),
+    kind               TEXT NOT NULL,     -- donation / subscription
+    amount_stars       INTEGER NOT NULL,
+    telegram_charge_id TEXT NOT NULL UNIQUE,
+    payload            TEXT,
+    created_at         INTEGER NOT NULL
+  );
+  CREATE INDEX payments_created_at ON payments(created_at);
+  `,
+];
+
+function migrate() {
+  const { user_version: current } = db.prepare('PRAGMA user_version').get();
+  for (let v = current; v < MIGRATIONS.length; v++) {
+    db.exec('BEGIN');
+    try {
+      db.exec(MIGRATIONS[v]);
+      db.exec(`PRAGMA user_version = ${v + 1}`);
+      db.exec('COMMIT');
+      console.log(`[db] migrated to version ${v + 1}`);
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+}
+
+migrate();
+console.log('[db] opened', DB_PATH);
+
+// Stats are secondary: a failed write (disk full, locked file) must never
+// break a download, so every tracking call logs and swallows its error.
+function safe(fn) {
+  return (...args) => {
+    try {
+      return fn(...args);
+    } catch (err) {
+      console.error('[db]', err);
+      return undefined;
+    }
+  };
+}
+
+const upsertUserStmt = db.prepare(`
+  INSERT INTO users (id, username, first_name, language_code, created_at, last_seen_at)
+  VALUES (?, ?, ?, ?, ?, ?)
+  ON CONFLICT(id) DO UPDATE SET
+    username      = excluded.username,
+    first_name    = excluded.first_name,
+    language_code = excluded.language_code,
+    last_seen_at  = excluded.last_seen_at,
+    blocked_bot   = 0
+`);
+
+export const touchUser = safe((from) => {
+  const now = Date.now();
+  upsertUserStmt.run(
+    from.id,
+    from.username ?? null,
+    from.first_name ?? null,
+    from.language_code ?? null,
+    now,
+    now,
+  );
+});
+
+const markBlockedStmt = db.prepare('UPDATE users SET blocked_bot = 1 WHERE id = ?');
+
+export const markBlocked = safe((userId) => {
+  markBlockedStmt.run(userId);
+});
+
+const addDownloadsStmt = db.prepare(`
+  UPDATE users SET download_count = download_count + ? WHERE id = ?
+  RETURNING download_count
+`);
+
+// Returns the user's new total of successful downloads, or undefined on failure.
+export const addDownloads = safe((userId, n) => {
+  return addDownloadsStmt.get(n, userId)?.download_count;
+});
+
+const insertDownloadStmt = db.prepare(`
+  INSERT INTO downloads
+    (user_id, url, platform, video_id, type, quality, status, error, file_size, duration_ms, created_at)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+`);
+
+export const recordDownload = safe(({
+  userId, url, platform, videoId = null, type, quality = null,
+  status, error = null, fileSize = null, durationMs = null,
+}) => {
+  insertDownloadStmt.run(
+    userId, url, platform, videoId, type, quality,
+    status, error, fileSize, durationMs, Date.now(),
+  );
+});
+
+const insertPaymentStmt = db.prepare(`
+  INSERT OR IGNORE INTO payments (user_id, kind, amount_stars, telegram_charge_id, payload, created_at)
+  VALUES (?, ?, ?, ?, ?, ?)
+`);
+
+export const recordPayment = safe(({ userId, kind, amountStars, chargeId, payload = null }) => {
+  insertPaymentStmt.run(userId, kind, amountStars, chargeId, payload, Date.now());
+});

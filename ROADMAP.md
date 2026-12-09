@@ -40,6 +40,7 @@ Telegram Stars (1–500 или своя сумма), крипта, номера 
 | `stdout maxBuffer length exceeded` на длинных видео: прогресс yt-dlp переполнял буфер, Node убивал скачивание | `--no-progress` при скачивании видео, буфер для JSON с информацией о видео — 64 МБ |
 | Ссылки `youtube.com/live/ID`, `/embed/ID` превращались в `watch?v=null` | ID видео берётся из ответа yt-dlp |
 | `music.youtube.com` шёл мимо WARP | Добавлен в `isYouTubeUrl` |
+| `sendPhoto ... wrong type of the web page content`: yt-dlp отдавал превью в WebP, Telegram его не принимал, и весь запрос падал без кнопок качества | Выбирается JPEG/PNG-превью; если фото всё равно не ушло — карточка приходит текстом |
 
 **Почему WARP работает и чем рискуем.** YouTube блокирует IP датацентров, а IP Cloudflare пропускает:
 через них сидят миллионы обычных пользователей WARP, бан задел бы живых людей. Это бесплатная лазейка, а не
@@ -98,9 +99,10 @@ Telegram Stars (1–500 или своя сумма), крипта, номера 
 
 ### Где лежит
 
-- Файл `/home/deployer/data/bot.db` на хосте, volume в контейнер (как `cookies.txt` и логи). Внутри
-  контейнера — не хранить, иначе пропадёт при пересборке.
-- Путь задаётся env-переменной (`DB_PATH`), локально по умолчанию — `./bot.db` (добавить в `.gitignore`).
+- Файл `/home/deployer/data/db/bot.db` на хосте; в контейнер монтируется **папка** `../data/db` → `/app/db`,
+  а не сам файл: в режиме WAL рядом с базой живут `bot.db-wal` и `bot.db-shm`. Внутри контейнера — не
+  хранить, иначе пропадёт при пересборке.
+- Путь задаётся env-переменной (`DB_PATH`), локально по умолчанию — `./bot.db` (в `.gitignore`).
 - Режим WAL (`PRAGMA journal_mode = WAL`) — чтение не блокирует запись.
 - Схема создаётся при старте (`CREATE TABLE IF NOT EXISTS`), простые миграции — по номеру версии
   (`PRAGMA user_version`).
@@ -125,11 +127,11 @@ CREATE TABLE downloads (
   id           INTEGER PRIMARY KEY,
   user_id      INTEGER NOT NULL REFERENCES users(id),
   url          TEXT NOT NULL,
-  platform     TEXT NOT NULL,           -- youtube / tiktok / instagram / other
+  platform     TEXT NOT NULL,           -- youtube / tiktok / instagram / x / facebook / vk / <hostname>
   video_id     TEXT,                    -- id из yt-dlp (info.id)
-  type         TEXT NOT NULL,           -- video / audio
-  quality      TEXT,                    -- 720p / best / ...
-  status       TEXT NOT NULL,           -- ok / error
+  type         TEXT NOT NULL,           -- info (ссылка прислана, до выбора качества) / video / audio
+  quality      TEXT,                    -- 720p / best / ...; NULL для audio и info
+  status       TEXT NOT NULL,           -- ok / error / rejected (слишком длинное / большое)
   error        TEXT,                    -- краткая причина
   file_size    INTEGER,
   from_cache   INTEGER NOT NULL DEFAULT 0,  -- шаг 2
@@ -169,8 +171,10 @@ CREATE TABLE payments (
 
 ### Бэкап
 
-Cron на хосте, раз в день, хранить последние 7 копий. Копировать через `sqlite3 bot.db ".backup ..."`
-(или `VACUUM INTO`), а не простым `cp` — так копия консистентна даже во время записи. Команды — в README.
+Cron на хосте, раз в день: `docker exec tiktok-zoomer-ok-bot node scripts/backup-db.js` — `VACUUM INTO`
+(консистентная копия даже во время записи, в отличие от `cp`), хранит последние 7 копий в
+`data/db/backups/`. Запуск внутри контейнера — чтобы не ставить `sqlite3` на хост и не упираться в права
+на файлы, принадлежащие uid 1000. Команды — в README.
 
 ### Готово, когда
 

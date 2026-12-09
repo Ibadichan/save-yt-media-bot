@@ -11,7 +11,9 @@ import { Bot, InputFile, InlineKeyboard, webhookCallback } from 'grammy';
 import express from 'express';
 import { rateLimit } from 'express-rate-limit';
 import translations from './translations.js';
-import { isYouTubeUrl, isYouTubePlaylist, extractVideoId } from './utils.js';
+import { isYouTubeUrl, isYouTubePlaylist, extractVideoId, getPlatform, errorBrief, errorReason } from './utils.js';
+import { touchUser, markBlocked, addDownloads, recordDownload, recordPayment } from './db.js';
+import { buildStatsText } from './stats.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -33,6 +35,11 @@ const {
   BGUTIL_PROVIDER_URL,
   YTDLP_PROXY,
 } = process.env;
+
+const ADMIN_IDS = new Set(
+  (process.env.ADMIN_ID ?? '').split(',').map((s) => s.trim()).filter(Boolean)
+);
+const isAdmin = (userId) => ADMIN_IDS.has(String(userId));
 
 const MAX_VIDEO_DURATION_SEC = process.env.MAX_VIDEO_DURATION_MIN
   ? Number(process.env.MAX_VIDEO_DURATION_MIN) * 60
@@ -285,8 +292,7 @@ async function downloadAudioOnly(url) {
   return { outputPath, abr };
 }
 
-const pendingMap = new Map(); // Map<userId, { videos: { url, title }[], thumbnailUrl, qualityLabels, audioAvailable, duration }>
-const downloadCountMap = new Map(); // Map<userId, number>
+const pendingMap = new Map(); // Map<userId, { videos: { url, id, title, uploader }[], thumbnailUrl, qualityLabels, audioAvailable, duration, sizeByQuality }>
 const awaitingStarsMap = new Map(); // Map<userId, true>
 
 function getLang(ctx) {
@@ -350,6 +356,19 @@ bot.catch((err) => console.error('Unhandled bot error:', err));
 // every user's pending quality selection ("session expired").
 process.on('unhandledRejection', (err) => console.error('Unhandled rejection:', err));
 
+// Any send to a private chat that comes back 403 means the user blocked the bot.
+bot.api.config.use(async (prev, method, payload, signal) => {
+  const res = await prev(method, payload, signal);
+  const chatId = Number(payload?.chat_id);
+  if (!res.ok && res.error_code === 403 && chatId > 0) markBlocked(chatId);
+  return res;
+});
+
+bot.use((ctx, next) => {
+  if (ctx.from && !ctx.from.is_bot) touchUser(ctx.from);
+  return next();
+});
+
 async function processMedia(ctx, quality, type = 'video+audio', sourceMsg = null) {
   const userId = ctx.from.id;
   const lang = getLang(ctx);
@@ -361,10 +380,22 @@ async function processMedia(ctx, quality, type = 'video+audio', sourceMsg = null
   }
 
   const { videos: videoList, thumbnailUrl, duration, sizeByQuality } = entry;
+  const dbType = type === 'audio' ? 'audio' : 'video';
+  const dbQuality = type === 'audio' ? null : (quality ?? 'best');
+  const record = (video, fields) => recordDownload({
+    userId,
+    url: video.url,
+    platform: getPlatform(video.url),
+    videoId: video.id ?? null,
+    type: dbType,
+    quality: dbQuality,
+    ...fields,
+  });
 
   if (type !== 'audio' && sizeByQuality) {
     const estimatedSize = sizeByQuality[quality ?? 'best'] ?? null;
     if (estimatedSize !== null && estimatedSize > MAX_FILE_BYTES) {
+      record(videoList[0], { status: 'rejected', error: 'file_too_large', fileSize: estimatedSize });
       await ctx.reply(`${translations[lang].errors.file_too_large} (~${formatFileSize(estimatedSize)})`);
       return;
     }
@@ -373,6 +404,7 @@ async function processMedia(ctx, quality, type = 'video+audio', sourceMsg = null
   if (type !== 'audio' && MAX_VIDEO_DURATION_SEC && duration && duration > MAX_VIDEO_DURATION_SEC) {
     const maxMin = Math.round(MAX_VIDEO_DURATION_SEC / 60);
     const durationMin = Math.ceil(duration / 60);
+    record(videoList[0], { status: 'rejected', error: 'video_too_long' });
     await ctx.reply(`${translations[lang].errors.video_too_long} ${maxMin} min (video: ${durationMin} min)`);
     return;
   }
@@ -397,15 +429,19 @@ async function processMedia(ctx, quality, type = 'video+audio', sourceMsg = null
   }
 
   while (videoList.length > 0) {
-    const { url, title, uploader } = videoList.at(-1);
+    const video = videoList.at(-1);
+    const { url, title, uploader } = video;
     const safeTitle = title.replace(/[\\/:*?"<>|]/g, '_').slice(0, 200);
     let outputPath = null;
+    let fileSize = null;
+    const startedAt = Date.now();
 
     try {
       if (type === 'audio') {
         const { outputPath: audioPath, abr } = await downloadAudioOnly(url);
         outputPath = audioPath;
         const { size: audioBytes } = await stat(outputPath);
+        fileSize = audioBytes;
         const ta = translations[lang].audio;
         const audioCaptionLines = [`🎵 <b>${escapeHtml(title)}</b>`];
         const metaParts = [];
@@ -422,6 +458,7 @@ async function processMedia(ctx, quality, type = 'video+audio', sourceMsg = null
       } else {
         outputPath = await downloadVideoAudio(url, quality);
         const { size: fileBytes } = await stat(outputPath);
+        fileSize = fileBytes;
         const t = translations[lang].video;
         const captionLines = [`🎬 <b>${escapeHtml(title)}</b>`];
         if (uploader) captionLines.push(`👤 <b>${t.author}:</b> ${escapeHtml(uploader)}`);
@@ -435,14 +472,14 @@ async function processMedia(ctx, quality, type = 'video+audio', sourceMsg = null
           { caption: captionLines.join('\n'), parse_mode: 'HTML' }
         );
       }
+      record(video, { status: 'ok', fileSize, durationMs: Date.now() - startedAt });
     } catch (error) {
       errorSize += 1;
       console.error(error);
-      const stderr = (error.stderr ?? '').trim();
-      const brief = (stderr || (error.message ?? '')).split('\n').filter(l => l.trim()).at(-1)?.slice(0, 200) ?? '';
+      record(video, { status: 'error', error: errorReason(error), fileSize, durationMs: Date.now() - startedAt });
       const msg = error.error_code === 413
         ? translations[lang].errors.file_too_large
-        : `${translations[lang].status.error} (${brief})`;
+        : `${translations[lang].status.error} (${errorBrief(error)})`;
       await ctx.reply(msg);
     } finally {
       if (outputPath) await unlink(outputPath).catch(() => {});
@@ -461,11 +498,11 @@ async function processMedia(ctx, quality, type = 'video+audio', sourceMsg = null
 
   console.log(`[user:${userId}] done: ${size - errorSize}/${size} ok`);
 
-  const prevCount = downloadCountMap.get(userId) ?? 0;
-  const newCount = prevCount + (size - errorSize);
-  downloadCountMap.set(userId, newCount);
+  const okCount = size - errorSize;
+  const newCount = okCount > 0 ? addDownloads(userId, okCount) : undefined;
+  const prevCount = newCount === undefined ? undefined : newCount - okCount;
 
-  if (Math.floor(newCount / 5) > Math.floor(prevCount / 5)) {
+  if (newCount !== undefined && Math.floor(newCount / 5) > Math.floor(prevCount / 5)) {
     await ctx.reply(translations[lang].donate.appeal, { reply_markup: buildDonateKeyboard(lang) });
   }
 }
@@ -544,6 +581,12 @@ bot.command('support', async (ctx) => {
   await ctx.reply(buildSupportText(lang), { parse_mode: 'HTML' });
 });
 
+// Non-admins fall through to the generic message handler, same as any unknown text.
+bot.command('stats', async (ctx, next) => {
+  if (!isAdmin(ctx.from?.id)) return next();
+  await ctx.reply(buildStatsText(), { parse_mode: 'HTML' });
+});
+
 bot.command('help', async (ctx) => {
   const lang = getLang(ctx);
   await ctx.reply(translations[lang].help.text, { parse_mode: 'HTML' });
@@ -607,8 +650,16 @@ bot.on('pre_checkout_query', async (ctx) => {
 
 bot.on('message:successful_payment', async (ctx) => {
   const lang = getLang(ctx);
-  const stars = ctx.message.successful_payment.total_amount;
+  const payment = ctx.message.successful_payment;
+  const stars = payment.total_amount;
   console.log(`[stars] payment from user:${ctx.from.id} amount:${stars}`);
+  recordPayment({
+    userId: ctx.from.id,
+    kind: 'donation',
+    amountStars: stars,
+    chargeId: payment.telegram_payment_charge_id,
+    payload: payment.invoice_payload,
+  });
   await ctx.reply(translations[lang].donate.stars_thanks);
 });
 
@@ -655,6 +706,24 @@ bot.on('message', async (ctx) => {
   const searchingMsg = await ctx.reply(translations[lang].status.searching).catch(() => null);
   const deleteSearchingMsg = () => searchingMsg && ctx.api.deleteMessage(searchingMsg.chat.id, searchingMsg.message_id).catch(() => {});
 
+  // One 'info' row per link: how many links people send, and how many fail
+  // before they even get to pick a quality.
+  const lookupStartedAt = Date.now();
+  let lookupVideoId = null;
+  let lookupRecorded = false;
+  const recordLookup = (fields) => {
+    lookupRecorded = true;
+    recordDownload({
+      userId,
+      url,
+      platform: getPlatform(url),
+      videoId: lookupVideoId,
+      type: 'info',
+      durationMs: Date.now() - lookupStartedAt,
+      ...fields,
+    });
+  };
+
   try {
     let videos = [];
     let qualityLabels = [];
@@ -671,6 +740,7 @@ bot.on('message', async (ctx) => {
         if (entry.id) {
           videos.push({
             url: `https://www.youtube.com/watch?v=${entry.id}`,
+            id: entry.id,
             title: entry.title ?? entry.id,
           });
         }
@@ -686,6 +756,7 @@ bot.on('message', async (ctx) => {
       caption = `📋 <b>${escapeHtml(playlist.title ?? 'Playlist')}</b>`;
     } else {
       const info = await getVideoInfo(url);
+      lookupVideoId = info.id ?? null;
       const title = info.title ?? url;
       duration = info.duration ?? null;
       qualityLabels = getQualityLabels(info);
@@ -700,14 +771,17 @@ bot.on('message', async (ctx) => {
       const canonicalUrl = isYouTubeUrl(url)
         ? `https://www.youtube.com/watch?v=${info.id ?? extractVideoId(url)}`
         : url;
-      videos.push({ url: canonicalUrl, title, uploader: info.uploader ?? info.channel ?? null });
+      videos.push({ url: canonicalUrl, id: info.id ?? null, title, uploader: info.uploader ?? info.channel ?? null });
       caption = `<b>${escapeHtml(title)}</b>`;
     }
 
     if (videos.length === 0) {
+      recordLookup({ status: 'error', error: 'empty playlist' });
       await deleteSearchingMsg();
       return;
     }
+
+    recordLookup({ status: 'ok' });
 
     pendingMap.set(userId, { videos, thumbnailUrl, qualityLabels, audioAvailable, duration, sizeByQuality });
 
@@ -718,9 +792,8 @@ bot.on('message', async (ctx) => {
   } catch (error) {
     await deleteSearchingMsg();
     console.error(error);
-    const stderr = (error.stderr ?? '').trim();
-    const brief = (stderr || (error.message ?? '')).split('\n').filter(l => l.trim()).at(-1)?.slice(0, 200) ?? '';
-    await ctx.reply(`${translations[lang].status.error} (${brief})`);
+    if (!lookupRecorded) recordLookup({ status: 'error', error: errorReason(error) });
+    await ctx.reply(`${translations[lang].status.error} (${errorBrief(error)})`);
   }
 });
 
@@ -741,19 +814,23 @@ if (process.env.NODE_ENV === 'production') {
   app.set('trust proxy', 1);
   app.use(express.json());
   app.use(rateLimit({ windowMs: 60_000, limit: 30, standardHeaders: true, legacyHeaders: false }));
-  // grammy's default onTimeout 'throw' rejects after 10s, and Express 4 doesn't
-  // catch async rejections, so Node crashes and wipes pendingMap. The message
-  // handler routinely exceeds 10s (yt-dlp info extraction through WARP), so just
-  // ack the webhook and let the update finish in the background.
-  app.use(webhookCallback(bot, 'express', { onTimeout: 'return' }));
-
-  const PORT = process.env.PORT || 3000;
-
+  // Before the webhook handler, which is mounted on every path and would
+  // otherwise swallow this request.
   app.get('/health', (_req, res) => {
     res.send('Bot is running');
   });
 
-  app.listen(PORT, () => {
+  // grammy's default onTimeout 'throw' rejects after 10s: Telegram would get a
+  // 500 and redeliver the update, so the same link would be processed twice.
+  // The message handler routinely exceeds 10s (yt-dlp info extraction through
+  // WARP), so just ack the webhook and let the update finish in the background.
+  app.use(webhookCallback(bot, 'express', { onTimeout: 'return' }));
+
+  const PORT = process.env.PORT || 3000;
+
+  // Express 5 passes listen errors (e.g. EADDRINUSE) to this callback instead of throwing.
+  app.listen(PORT, (err) => {
+    if (err) throw err;
     console.log(`Bot listening on port ${PORT}`);
   });
 
