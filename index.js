@@ -15,6 +15,7 @@ import { isYouTubeUrl, isYouTubePlaylist, extractVideoId, getPlatform, errorBrie
 import {
   touchUser, markBlocked, addDownloads, recordDownload, recordPayment,
   getCachedFile, saveCachedFile, hitCachedFile, deleteCachedFile,
+  saveCard, getCard, deleteCard,
 } from './db.js';
 import { buildStatsText } from './stats.js';
 
@@ -299,7 +300,6 @@ async function downloadAudioOnly(url) {
   return { outputPath, abr };
 }
 
-const pendingMap = new Map(); // Map<userId, { videos: { url, id, title, uploader }[], thumbnailUrl, qualityLabels, audioAvailable, duration, sizeByQuality }>
 const awaitingStarsMap = new Map(); // Map<userId, true>
 
 function getLang(ctx) {
@@ -359,8 +359,8 @@ const bot = new Bot(TELEGRAM_TOKEN, {
 
 bot.catch((err) => console.error('Unhandled bot error:', err));
 
-// A stray rejected promise shouldn't take the whole bot down: a restart wipes
-// every user's pending quality selection ("session expired").
+// A stray rejected promise shouldn't take the whole bot down: a crash kills
+// every download in progress.
 process.on('unhandledRejection', (err) => console.error('Unhandled rejection:', err));
 
 // Any send to a private chat that comes back 403 means the user blocked the bot.
@@ -431,15 +431,13 @@ function sendMedia(ctx, lang, { type, file, video, quality, duration, fileSize, 
   return ctx.replyWithDocument(file, { caption: lines.join('\n'), parse_mode: 'HTML' });
 }
 
-async function processMedia(ctx, quality, type = 'video+audio', sourceMsg = null) {
+// entry is the card stored by the message handler (see saveCard); token
+// identifies it. The card stays usable after a rejection (too long / too
+// large) so the user can pick another option, and is deleted once the
+// download actually starts.
+async function processMedia(ctx, token, entry, quality, type = 'video+audio', sourceMsg = null) {
   const userId = ctx.from.id;
   const lang = getLang(ctx);
-  const entry = pendingMap.get(userId);
-
-  if (!entry) {
-    await ctx.reply(translations[lang].errors.session_expired);
-    return;
-  }
 
   const { videos: videoList, thumbnailUrl, duration, sizeByQuality } = entry;
   const dbType = type === 'audio' ? 'audio' : 'video';
@@ -473,6 +471,8 @@ async function processMedia(ctx, quality, type = 'video+audio', sourceMsg = null
     await ctx.reply(`${translations[lang].errors.video_too_long} ${maxMin} min (video: ${durationMin} min)`);
     return;
   }
+
+  deleteCard(token);
 
   const size = videoList.length;
   let errorSize = 0;
@@ -587,23 +587,21 @@ async function processMedia(ctx, quality, type = 'video+audio', sourceMsg = null
 
 const MAIN_RESOLUTIONS = [360, 480, 720, 1080];
 
-const NO_CACHE = { qualities: new Set(), audio: false };
+const NO_CACHE = { qualities: [], audio: false };
 
 // Which of a single video's options are already in the file_id cache, so the
 // keyboard can mark them ⚡. Playlists are skipped: a partly cached playlist
 // still has to download the rest.
 function findCachedOptions(video, qualityLabels) {
-  const qualities = new Set(
-    [...qualityLabels, 'best'].filter((q) => {
-      const key = buildCacheKey(video, 'video+audio', q === 'best' ? null : q);
-      return key && getCachedFile(key);
-    })
-  );
+  const qualities = [...qualityLabels, 'best'].filter((q) => {
+    const key = buildCacheKey(video, 'video+audio', q === 'best' ? null : q);
+    return key && getCachedFile(key);
+  });
   const audioKey = buildCacheKey(video, 'audio', null);
   return { qualities, audio: Boolean(audioKey && getCachedFile(audioKey)) };
 }
 
-const hasCachedOptions = (cached) => cached.qualities.size > 0 || cached.audio;
+const hasCachedOptions = (cached) => cached.qualities.length > 0 || cached.audio;
 
 // Up to 4 buttons per row.
 function chunkRows(buttons) {
@@ -614,15 +612,16 @@ function chunkRows(buttons) {
 
 // Cached (⚡) options go first, on their own row, and aren't repeated below;
 // the rest of the keyboard is laid out exactly as without a cache.
-function buildQualityKeyboard(lang, qualityLabels, audioAvailable, showAll = false, cached = NO_CACHE) {
+// Buttons carry the card's token: dl:<token>:<quality | audio | best | more>.
+function buildQualityKeyboard(lang, token, qualityLabels, audioAvailable, showAll = false, cached = NO_CACHE) {
   const options = translations[lang].quality_select.options;
-  const btn = (text, value) => InlineKeyboard.text(text, `dl:${value}`);
+  const btn = (text, value) => InlineKeyboard.text(text, `dl:${token}:${value}`);
   const rows = [];
 
   const instant = [];
-  if (qualityLabels.length === 0 && cached.qualities.has('best')) instant.push(btn(`⚡ ${options.best}`, 'best'));
+  if (qualityLabels.length === 0 && cached.qualities.includes('best')) instant.push(btn(`⚡ ${options.best}`, 'best'));
   for (const q of qualityLabels) {
-    if (cached.qualities.has(q)) instant.push(btn(`⚡ ${q}`, q));
+    if (cached.qualities.includes(q)) instant.push(btn(`⚡ ${q}`, q));
   }
   if (audioAvailable && cached.audio) instant.push(btn(options.audio_instant, 'audio'));
   rows.push(...chunkRows(instant));
@@ -630,7 +629,7 @@ function buildQualityKeyboard(lang, qualityLabels, audioAvailable, showAll = fal
   const mainLabels = MAIN_RESOLUTIONS
     .map((res) => qualityLabels.find((l) => parseInt(l) === res))
     .filter(Boolean);
-  const notCached = (q) => !cached.qualities.has(q);
+  const notCached = (q) => !cached.qualities.includes(q);
   const collapsed = !showAll && mainLabels.length > 0;
   const toShow = (collapsed ? mainLabels : qualityLabels).filter(notCached);
 
@@ -652,12 +651,17 @@ bot.callbackQuery(/^dl:/, async (ctx) => {
   await ctx.answerCallbackQuery();
 
   const lang = getLang(ctx);
-  const value = ctx.callbackQuery.data.slice(3);
+  // Buttons sent before cards had tokens (dl:720p) don't match and count as expired.
+  const match = ctx.callbackQuery.data.match(/^dl:([\w-]+):(.+)$/);
+  const entry = match ? getCard(match[1], ctx.from.id) : undefined;
+  if (!entry) {
+    await ctx.reply(translations[lang].errors.session_expired);
+    return;
+  }
+  const [, token, value] = match;
 
   if (value === 'more') {
-    const entry = pendingMap.get(ctx.from.id);
-    if (!entry) return;
-    const keyboard = buildQualityKeyboard(lang, entry.qualityLabels, entry.audioAvailable, true, entry.cached);
+    const keyboard = buildQualityKeyboard(lang, token, entry.qualityLabels, entry.audioAvailable, true, entry.cached);
     await ctx.editMessageReplyMarkup({ reply_markup: keyboard }).catch((e) => {
       if (e.error_code !== 400) throw e;
     });
@@ -666,15 +670,14 @@ bot.callbackQuery(/^dl:/, async (ctx) => {
 
   const sourceMsg = ctx.callbackQuery.message;
   if (value === 'audio') {
-    processMedia(ctx, 'best', 'audio', sourceMsg).catch(console.error);
+    processMedia(ctx, token, entry, 'best', 'audio', sourceMsg).catch(console.error);
   } else {
-    processMedia(ctx, value === 'best' ? null : value, 'video+audio', sourceMsg).catch(console.error);
+    processMedia(ctx, token, entry, value === 'best' ? null : value, 'video+audio', sourceMsg).catch(console.error);
   }
 });
 
 bot.command('start', async (ctx) => {
   const lang = getLang(ctx);
-  pendingMap.delete(ctx.from.id);
   const username = BOT_USERNAME ? ` @${BOT_USERNAME}` : '';
   await ctx.reply(translations[lang].greeting(username) + '\n\n' + translations[lang].getting_started);
   await ctx.reply(translations[lang].donate.appeal, { reply_markup: buildDonateKeyboard(lang) });
@@ -772,48 +775,42 @@ bot.on('message:successful_payment', async (ctx) => {
   await ctx.reply(translations[lang].donate.stars_thanks);
 });
 
-bot.on('message', async (ctx) => {
-  const userId = ctx.from.id;
-  const url = ctx.message.text?.trim();
-  const lang = getLang(ctx);
+const MAX_LINKS_PER_MESSAGE = 5;
 
-  console.log(`[user:${userId}] message: ${url}`);
-
-  if (awaitingStarsMap.get(userId)) {
-    const t = translations[lang].donate;
-    const amount = parseInt(url);
-    if (!amount || amount < 1 || amount > 10000) {
-      await ctx.reply(t.stars_invalid_amount);
-      return;
+// Links as Telegram itself marked them up (entities), so "look at https://…",
+// several links in one message and hidden text links all work. Falls back to
+// the whole text for the rare message without entities.
+function extractUrls(message) {
+  const text = message.text ?? message.caption ?? '';
+  const entities = message.entities ?? message.caption_entities ?? [];
+  const found = [];
+  for (const e of entities) {
+    if (e.type === 'url') {
+      // "youtu.be/abc" is marked up as a link too, but has no scheme.
+      const raw = text.slice(e.offset, e.offset + e.length);
+      found.push(/^[a-z][a-z\d+.-]*:\/\//i.test(raw) ? raw : `https://${raw}`);
+    } else if (e.type === 'text_link') {
+      found.push(e.url);
     }
-    awaitingStarsMap.delete(userId);
-    const link = await ctx.api.createInvoiceLink(
-      t.stars_title,
-      t.stars_description,
-      `donation_${amount}`,
-      '',
-      'XTR',
-      [{ label: t.stars_title, amount }]
-    );
-    const keyboard = new InlineKeyboard().url(`⭐ ${amount}`, link);
-    await ctx.reply(t.stars_description, { reply_markup: keyboard });
-    return;
   }
+  // No entities: accept the text only if it already is a full URL, as before.
+  if (found.length === 0 && text.trim()) found.push(text.trim());
 
-  if (!url) {
-    await ctx.reply(translations[lang].errors.no_url);
-    return;
+  const urls = [];
+  for (const candidate of found) {
+    try {
+      const { protocol } = new URL(candidate);
+      if ((protocol === 'http:' || protocol === 'https:') && !urls.includes(candidate)) urls.push(candidate);
+    } catch {}
   }
+  return urls;
+}
 
-  try {
-    new URL(url); // validate URL syntax
-  } catch {
-    await ctx.reply(translations[lang].errors.invalid_url);
-    return;
-  }
-
-  const searchingMsg = await ctx.reply(translations[lang].status.searching).catch(() => null);
-  const deleteSearchingMsg = () => searchingMsg && ctx.api.deleteMessage(searchingMsg.chat.id, searchingMsg.message_id).catch(() => {});
+// Looks one link up and sends its card with quality buttons. Errors are
+// reported per link, so one bad link doesn't stop the others.
+async function handleLink(ctx, url, { showUrlInErrors }) {
+  const userId = ctx.from.id;
+  const lang = getLang(ctx);
 
   // One 'info' row per link: how many links people send, and how many fail
   // before they even get to pick a quality.
@@ -886,7 +883,6 @@ bot.on('message', async (ctx) => {
 
     if (videos.length === 0) {
       recordLookup({ status: 'error', error: 'empty playlist' });
-      await deleteSearchingMsg();
       return;
     }
 
@@ -897,17 +893,75 @@ bot.on('message', async (ctx) => {
       caption += `\n\n<i>${translations[lang].quality_select.instant_hint}</i>`;
     }
 
-    pendingMap.set(userId, { videos, thumbnailUrl, qualityLabels, audioAvailable, duration, sizeByQuality, cached });
+    const token = randomBytes(6).toString('base64url');
+    saveCard(token, userId, { videos, thumbnailUrl, qualityLabels, audioAvailable, duration, sizeByQuality, cached });
 
-    const keyboard = buildQualityKeyboard(lang, qualityLabels, audioAvailable, false, cached);
-
-    await deleteSearchingMsg();
+    const keyboard = buildQualityKeyboard(lang, token, qualityLabels, audioAvailable, false, cached);
     await replyWithOptionalPhoto(ctx, thumbnailUrl, caption, { parse_mode: 'HTML', reply_markup: keyboard });
   } catch (error) {
-    await deleteSearchingMsg();
     console.error(error);
     if (!lookupRecorded) recordLookup({ status: 'error', error: errorReason(error) });
-    await ctx.reply(`${translations[lang].status.error} (${errorBrief(error)})`);
+    const where = showUrlInErrors ? `🔗 ${url}\n` : '';
+    await ctx.reply(`${where}${translations[lang].status.error} (${errorBrief(error)})`, {
+      link_preview_options: { is_disabled: true },
+    });
+  }
+}
+
+bot.on('message', async (ctx) => {
+  const userId = ctx.from.id;
+  const text = (ctx.message.text ?? ctx.message.caption)?.trim();
+  const lang = getLang(ctx);
+
+  console.log(`[user:${userId}] message: ${text}`);
+
+  if (awaitingStarsMap.get(userId)) {
+    const t = translations[lang].donate;
+    const amount = parseInt(text);
+    if (!amount || amount < 1 || amount > 10000) {
+      await ctx.reply(t.stars_invalid_amount);
+      return;
+    }
+    awaitingStarsMap.delete(userId);
+    const link = await ctx.api.createInvoiceLink(
+      t.stars_title,
+      t.stars_description,
+      `donation_${amount}`,
+      '',
+      'XTR',
+      [{ label: t.stars_title, amount }]
+    );
+    const keyboard = new InlineKeyboard().url(`⭐ ${amount}`, link);
+    await ctx.reply(t.stars_description, { reply_markup: keyboard });
+    return;
+  }
+
+  if (!text) {
+    await ctx.reply(translations[lang].errors.no_url);
+    return;
+  }
+
+  const allUrls = extractUrls(ctx.message);
+  if (allUrls.length === 0) {
+    await ctx.reply(translations[lang].errors.invalid_url);
+    return;
+  }
+
+  const urls = allUrls.slice(0, MAX_LINKS_PER_MESSAGE);
+  if (allUrls.length > urls.length) {
+    await ctx.reply(translations[lang].errors.too_many_links(MAX_LINKS_PER_MESSAGE));
+  }
+
+  const status = translations[lang].status;
+  const searchingMsg = await ctx.reply(urls.length > 1 ? status.searching_many(urls.length) : status.searching).catch(() => null);
+
+  // One after another, not in parallel: no bursts of yt-dlp requests through WARP.
+  for (const url of urls) {
+    await handleLink(ctx, url, { showUrlInErrors: urls.length > 1 });
+  }
+
+  if (searchingMsg) {
+    await ctx.api.deleteMessage(searchingMsg.chat.id, searchingMsg.message_id).catch(() => {});
   }
 });
 

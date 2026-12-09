@@ -78,6 +78,17 @@ const MIGRATIONS = [
     last_hit_at    INTEGER
   );
   `,
+  // v3: quality-selection cards. Each card's buttons carry its token, so a user
+  // can have several open cards, and they survive a restart / deploy.
+  `
+  CREATE TABLE quality_cards (
+    token      TEXT PRIMARY KEY,
+    user_id    INTEGER NOT NULL,
+    data       TEXT NOT NULL,             -- JSON: videos, qualities, thumbnail, size estimates, cached options
+    created_at INTEGER NOT NULL
+  );
+  CREATE INDEX quality_cards_created_at ON quality_cards(created_at);
+  `,
 ];
 
 function migrate() {
@@ -210,4 +221,32 @@ const deleteCachedFileStmt = db.prepare('DELETE FROM file_cache WHERE key = ?');
 
 export const deleteCachedFile = safe((key) => {
   deleteCachedFileStmt.run(key);
+});
+
+// Cards nobody clicked within a day are dropped. A card is ~1 KB (a playlist
+// up to a few dozen KB), so the table stays tiny.
+const CARD_TTL_MS = 24 * 60 * 60 * 1000;
+
+const saveCardStmt = db.prepare('INSERT INTO quality_cards (token, user_id, data, created_at) VALUES (?, ?, ?, ?)');
+const pruneCardsStmt = db.prepare('DELETE FROM quality_cards WHERE created_at < ?');
+
+export const saveCard = safe((token, userId, data) => {
+  const now = Date.now();
+  pruneCardsStmt.run(now - CARD_TTL_MS);
+  saveCardStmt.run(token, userId, JSON.stringify(data), now);
+  return true;
+});
+
+// Only the card's owner can use it.
+const getCardStmt = db.prepare('SELECT data FROM quality_cards WHERE token = ? AND user_id = ? AND created_at >= ?');
+
+export const getCard = safe((token, userId) => {
+  const row = getCardStmt.get(token, userId, Date.now() - CARD_TTL_MS);
+  return row ? JSON.parse(row.data) : undefined;
+});
+
+const deleteCardStmt = db.prepare('DELETE FROM quality_cards WHERE token = ?');
+
+export const deleteCard = safe((token) => {
+  deleteCardStmt.run(token);
 });

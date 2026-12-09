@@ -10,6 +10,7 @@ const translations = {
       "Send me a video link — YouTube, TikTok, Instagram, Twitter/X, Vimeo and more.\n\n/donate — support the project\n/help — how to use\n/support — contact developer",
     status: {
       searching: "Searching video…",
+      searching_many: (n) => `Found ${n} links, searching…`,
       found: "Found:",
       downloading: "Downloading…",
       success: "Successfully downloaded!",
@@ -22,6 +23,7 @@ const translations = {
       file_too_large:
         "The file is too large for Telegram (max 2 GB). Try a lower quality.",
       video_too_long: "Video is too long. Max allowed duration:",
+      too_many_links: (n) => `Only the first ${n} links will be processed.`,
       download_timeout: "Download took too long and was stopped. Try a lower quality or audio only.",
     },
     quality_select: {
@@ -88,6 +90,7 @@ const translations = {
       "Отправь ссылку на видео — YouTube, TikTok, Instagram, Twitter/X, Vimeo и другие.\n\n/donate — поддержать проект\n/help — как пользоваться\n/support — связаться с разработчиком",
     status: {
       searching: "Поиск видео…",
+      searching_many: (n) => `Нашёл ссылок: ${n}, ищу…`,
       found: "Найдено:",
       downloading: "Загрузка…",
       success: "Успех!",
@@ -100,6 +103,7 @@ const translations = {
       file_too_large:
         "Файл слишком большой для Telegram (макс. 2 ГБ). Попробуй качество ниже.",
       video_too_long: "Видео слишком длинное. Максимальная длительность:",
+      too_many_links: (n) => `Обработаю только первые ${n} ссылок.`,
       download_timeout: "Скачивание заняло слишком много времени и было остановлено. Попробуй качество пониже или только аудио.",
     },
     quality_select: {
