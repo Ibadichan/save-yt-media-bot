@@ -30,7 +30,9 @@ const translations = {
         best: "Best",
         other: "▼ Other",
         audio: "🎶 Audio",
+        audio_instant: "⚡ Audio",
       },
+      instant_hint: "⚡ — already saved, arrives instantly",
     },
     donate: {
       label: "Support the project",
@@ -106,7 +108,9 @@ const translations = {
         best: "Лучшее",
         other: "▼ Другие",
         audio: "🎶 Аудио",
+        audio_instant: "⚡ Аудио",
       },
+      instant_hint: "⚡ — уже готово, придёт мгновенно",
     },
     donate: {
       label: "Поддержать проект",

@@ -456,7 +456,10 @@ async function processMedia(ctx, quality, type = 'video+audio', sourceMsg = null
 
   if (type !== 'audio' && sizeByQuality) {
     const estimatedSize = sizeByQuality[quality ?? 'best'] ?? null;
-    if (estimatedSize !== null && estimatedSize > MAX_FILE_BYTES) {
+    // yt-dlp's size is an estimate; a cached file already made it through Telegram.
+    const cacheKey = buildCacheKey(videoList[0], type, quality);
+    const isCached = Boolean(cacheKey && getCachedFile(cacheKey));
+    if (estimatedSize !== null && estimatedSize > MAX_FILE_BYTES && !isCached) {
       record(videoList[0], { status: 'rejected', error: 'file_too_large', fileSize: estimatedSize });
       await ctx.reply(`${translations[lang].errors.file_too_large} (~${formatFileSize(estimatedSize)})`);
       return;
@@ -584,31 +587,52 @@ async function processMedia(ctx, quality, type = 'video+audio', sourceMsg = null
 
 const MAIN_RESOLUTIONS = [360, 480, 720, 1080];
 
-function buildQualityKeyboard(lang, qualityLabels, audioAvailable, showAll = false) {
+const NO_CACHE = { qualities: new Set(), audio: false };
+
+// Which of a single video's options are already in the file_id cache, so the
+// keyboard can mark them ⚡. Playlists are skipped: a partly cached playlist
+// still has to download the rest.
+function findCachedOptions(video, qualityLabels) {
+  const qualities = new Set(
+    [...qualityLabels, 'best'].filter((q) => {
+      const key = buildCacheKey(video, 'video+audio', q === 'best' ? null : q);
+      return key && getCachedFile(key);
+    })
+  );
+  const audioKey = buildCacheKey(video, 'audio', null);
+  return { qualities, audio: Boolean(audioKey && getCachedFile(audioKey)) };
+}
+
+const hasCachedOptions = (cached) => cached.qualities.size > 0 || cached.audio;
+
+function buildQualityKeyboard(lang, qualityLabels, audioAvailable, showAll = false, cached = NO_CACHE) {
   const keyboard = new InlineKeyboard();
+  const options = translations[lang].quality_select.options;
   const mainLabels = MAIN_RESOLUTIONS
     .map((res) => qualityLabels.find((l) => parseInt(l) === res))
     .filter(Boolean);
-  const mainSet = new Set(mainLabels);
-  const extraLabels = qualityLabels.filter((l) => !mainSet.has(l));
-  const toShow = (showAll || mainLabels.length === 0) ? qualityLabels : mainLabels;
+  // Cached qualities stay visible even if they'd normally hide under "Other".
+  const collapsedLabels = qualityLabels.filter((l) => mainLabels.includes(l) || cached.qualities.has(l));
+  const hiddenCount = qualityLabels.length - collapsedLabels.length;
+  const toShow = (showAll || mainLabels.length === 0) ? qualityLabels : collapsedLabels;
+  const icon = (q) => (cached.qualities.has(q) ? '⚡' : '🎬');
 
   if (toShow.length === 0) {
     // No quality info available (e.g. some platforms) — offer a single download button
-    keyboard.text(`🎬 ${translations[lang].quality_select.options.best}`, 'dl:best');
+    keyboard.text(`${icon('best')} ${options.best}`, 'dl:best');
   } else {
     toShow.forEach((label, i) => {
       if (i > 0 && i % 4 === 0) keyboard.row();
-      keyboard.text(`🎬 ${label}`, `dl:${label}`);
+      keyboard.text(`${icon(label)} ${label}`, `dl:${label}`);
     });
 
-    if (!showAll && mainLabels.length > 0 && extraLabels.length > 0) {
-      keyboard.row().text(translations[lang].quality_select.options.other, 'dl:more');
+    if (!showAll && mainLabels.length > 0 && hiddenCount > 0) {
+      keyboard.row().text(options.other, 'dl:more');
     }
   }
 
   if (audioAvailable) {
-    keyboard.row().text(translations[lang].quality_select.options.audio, 'dl:audio');
+    keyboard.row().text(cached.audio ? options.audio_instant : options.audio, 'dl:audio');
   }
 
   return keyboard;
@@ -623,7 +647,7 @@ bot.callbackQuery(/^dl:/, async (ctx) => {
   if (value === 'more') {
     const entry = pendingMap.get(ctx.from.id);
     if (!entry) return;
-    const keyboard = buildQualityKeyboard(lang, entry.qualityLabels, entry.audioAvailable, true);
+    const keyboard = buildQualityKeyboard(lang, entry.qualityLabels, entry.audioAvailable, true, entry.cached);
     await ctx.editMessageReplyMarkup({ reply_markup: keyboard }).catch((e) => {
       if (e.error_code !== 400) throw e;
     });
@@ -858,9 +882,14 @@ bot.on('message', async (ctx) => {
 
     recordLookup({ status: 'ok' });
 
-    pendingMap.set(userId, { videos, thumbnailUrl, qualityLabels, audioAvailable, duration, sizeByQuality });
+    const cached = isYouTubePlaylist(url) ? NO_CACHE : findCachedOptions(videos[0], qualityLabels);
+    if (hasCachedOptions(cached)) {
+      caption += `\n\n<i>${translations[lang].quality_select.instant_hint}</i>`;
+    }
 
-    const keyboard = buildQualityKeyboard(lang, qualityLabels, audioAvailable);
+    pendingMap.set(userId, { videos, thumbnailUrl, qualityLabels, audioAvailable, duration, sizeByQuality, cached });
+
+    const keyboard = buildQualityKeyboard(lang, qualityLabels, audioAvailable, false, cached);
 
     await deleteSearchingMsg();
     await replyWithOptionalPhoto(ctx, thumbnailUrl, caption, { parse_mode: 'HTML', reply_markup: keyboard });
