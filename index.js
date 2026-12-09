@@ -84,7 +84,7 @@ function buildYtdlpArgs(extraArgs = [], url = null) {
 async function getVideoInfo(url) {
   const args = buildYtdlpArgs(['--dump-json', '--no-playlist', url], url);
   const { stdout } = await execFileAsync(YTDLP_PATH, args, {
-    maxBuffer: 10 * 1024 * 1024,
+    maxBuffer: 64 * 1024 * 1024,
     timeout: 30_000,
   });
   return JSON.parse(stdout);
@@ -98,7 +98,7 @@ async function getPlaylistInfo(playlistUrl) {
     playlistUrl,
   ], playlistUrl);
   const { stdout } = await execFileAsync(YTDLP_PATH, args, {
-    maxBuffer: 10 * 1024 * 1024,
+    maxBuffer: 64 * 1024 * 1024,
     timeout: 60_000,
   });
   return JSON.parse(stdout);
@@ -194,6 +194,9 @@ async function downloadVideoAudio(url, qualityLabel) {
     '--merge-output-format', 'mp4',
     '--embed-metadata',
     '--concurrent-fragments', '4',
+    // Progress lines are never read but pile up in execFile's stdout buffer;
+    // on long downloads they overflow maxBuffer and Node kills yt-dlp mid-download.
+    '--no-progress',
     '-o', outputPath,
     '--no-playlist',
     url,
