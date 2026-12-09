@@ -324,6 +324,10 @@ const bot = new Bot(TELEGRAM_TOKEN, {
 
 bot.catch((err) => console.error('Unhandled bot error:', err));
 
+// A stray rejected promise shouldn't take the whole bot down: a restart wipes
+// every user's pending quality selection ("session expired").
+process.on('unhandledRejection', (err) => console.error('Unhandled rejection:', err));
+
 async function processMedia(ctx, quality, type = 'video+audio', sourceMsg = null) {
   const userId = ctx.from.id;
   const lang = getLang(ctx);
@@ -723,7 +727,11 @@ if (process.env.NODE_ENV === 'production') {
   app.set('trust proxy', 1);
   app.use(express.json());
   app.use(rateLimit({ windowMs: 60_000, limit: 30, standardHeaders: true, legacyHeaders: false }));
-  app.use(webhookCallback(bot, 'express'));
+  // grammy's default onTimeout 'throw' rejects after 10s, and Express 4 doesn't
+  // catch async rejections, so Node crashes and wipes pendingMap. The message
+  // handler routinely exceeds 10s (yt-dlp info extraction through WARP), so just
+  // ack the webhook and let the update finish in the background.
+  app.use(webhookCallback(bot, 'express', { onTimeout: 'return' }));
 
   const PORT = process.env.PORT || 3000;
 
