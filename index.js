@@ -12,7 +12,10 @@ import express from 'express';
 import { rateLimit } from 'express-rate-limit';
 import translations from './translations.js';
 import { isYouTubeUrl, isYouTubePlaylist, extractVideoId, getPlatform, errorBrief, errorReason } from './utils.js';
-import { touchUser, markBlocked, addDownloads, recordDownload, recordPayment } from './db.js';
+import {
+  touchUser, markBlocked, addDownloads, recordDownload, recordPayment,
+  getCachedFile, saveCachedFile, hitCachedFile, deleteCachedFile,
+} from './db.js';
 import { buildStatsText } from './stats.js';
 
 const execFileAsync = promisify(execFile);
@@ -383,6 +386,51 @@ bot.on('my_chat_member', (ctx) => {
   if (ctx.chat.type === 'private' && isBlockUpdate(ctx)) markBlocked(ctx.from.id);
 });
 
+// Only platforms whose yt-dlp ids are stable and unique: the generic extractor
+// can return ids like "video" for unrelated pages, and a cache hit there would
+// send someone a different file.
+const CACHEABLE_PLATFORMS = new Set(['youtube', 'tiktok', 'instagram', 'x', 'facebook', 'vk']);
+
+function buildCacheKey(video, type, quality) {
+  const platform = getPlatform(video.url);
+  if (!video.id || !CACHEABLE_PLATFORMS.has(platform)) return null;
+  return type === 'audio'
+    ? `${platform}:${video.id}:audio:mp3`
+    : `${platform}:${video.id}:video:${quality ?? 'best'}`;
+}
+
+// Sends either a fresh upload (InputFile) or a cached file_id; the caption is
+// rebuilt every time, in the current user's language.
+function sendMedia(ctx, lang, { type, file, video, quality, duration, fileSize, abr }) {
+  const { url, title, uploader } = video;
+  if (type === 'audio') {
+    const ta = translations[lang].audio;
+    const lines = [`🎵 <b>${escapeHtml(title)}</b>`];
+    const metaParts = [];
+    if (abr) metaParts.push(`🎧 <b>${ta.bitrate}:</b> ${Math.round(abr)} kbps`);
+    if (fileSize) metaParts.push(`<b>${ta.size}:</b> ${formatFileSize(fileSize)}`);
+    if (metaParts.length) lines.push(metaParts.join(' | '));
+    lines.push(`🔗 <a href="${url}"><b>${ta.source}</b></a>`);
+    lines.push('');
+    if (BOT_USERNAME) lines.push(`@${BOT_USERNAME}`);
+    return ctx.replyWithAudio(file, {
+      title, performer: uploader ?? undefined, caption: lines.join('\n'), parse_mode: 'HTML',
+    });
+  }
+  const t = translations[lang].video;
+  const lines = [`🎬 <b>${escapeHtml(title)}</b>`];
+  if (uploader) lines.push(`👤 <b>${t.author}:</b> ${escapeHtml(uploader)}`);
+  if (duration) lines.push(`⏱ <b>${t.duration}:</b> ${formatDuration(duration)}`);
+  if (quality) {
+    const sizePart = fileSize ? ` | <b>${t.size}:</b> ${formatFileSize(fileSize)}` : '';
+    lines.push(`⚙️ <b>${t.resolution}:</b> ${quality}${sizePart}`);
+  }
+  lines.push(`🔗 <a href="${url}"><b>${t.source}</b></a>`);
+  lines.push('');
+  if (BOT_USERNAME) lines.push(`@${BOT_USERNAME}`);
+  return ctx.replyWithDocument(file, { caption: lines.join('\n'), parse_mode: 'HTML' });
+}
+
 async function processMedia(ctx, quality, type = 'video+audio', sourceMsg = null) {
   const userId = ctx.from.id;
   const lang = getLang(ctx);
@@ -444,49 +492,60 @@ async function processMedia(ctx, quality, type = 'video+audio', sourceMsg = null
 
   while (videoList.length > 0) {
     const video = videoList.at(-1);
-    const { url, title, uploader } = video;
+    const { url, title } = video;
     const safeTitle = title.replace(/[\\/:*?"<>|]/g, '_').slice(0, 200);
+    const cacheKey = buildCacheKey(video, type, quality);
     let outputPath = null;
     let fileSize = null;
+    let fromCache = false;
     const startedAt = Date.now();
 
     try {
-      if (type === 'audio') {
-        const { outputPath: audioPath, abr } = await downloadAudioOnly(url);
-        outputPath = audioPath;
-        const { size: audioBytes } = await stat(outputPath);
-        fileSize = audioBytes;
-        const ta = translations[lang].audio;
-        const audioCaptionLines = [`🎵 <b>${escapeHtml(title)}</b>`];
-        const metaParts = [];
-        if (abr) metaParts.push(`🎧 <b>${ta.bitrate}:</b> ${Math.round(abr)} kbps`);
-        metaParts.push(`<b>${ta.size}:</b> ${formatFileSize(audioBytes)}`);
-        audioCaptionLines.push(metaParts.join(' | '));
-        audioCaptionLines.push(`🔗 <a href="${url}"><b>${ta.source}</b></a>`);
-        audioCaptionLines.push('');
-        if (BOT_USERNAME) audioCaptionLines.push(`@${BOT_USERNAME}`);
-        await ctx.replyWithAudio(
-          new InputFile(createReadStream(outputPath), `${safeTitle}.mp3`),
-          { title, performer: uploader ?? undefined, caption: audioCaptionLines.join('\n'), parse_mode: 'HTML' }
-        );
-      } else {
-        outputPath = await downloadVideoAudio(url, quality);
-        const { size: fileBytes } = await stat(outputPath);
-        fileSize = fileBytes;
-        const t = translations[lang].video;
-        const captionLines = [`🎬 <b>${escapeHtml(title)}</b>`];
-        if (uploader) captionLines.push(`👤 <b>${t.author}:</b> ${escapeHtml(uploader)}`);
-        if (duration) captionLines.push(`⏱ <b>${t.duration}:</b> ${formatDuration(duration)}`);
-        if (quality) captionLines.push(`⚙️ <b>${t.resolution}:</b> ${quality} | <b>${t.size}:</b> ${formatFileSize(fileBytes)}`);
-        captionLines.push(`🔗 <a href="${url}"><b>${t.source}</b></a>`);
-        captionLines.push('');
-        if (BOT_USERNAME) captionLines.push(`@${BOT_USERNAME}`);
-        await ctx.replyWithDocument(
-          new InputFile(createReadStream(outputPath), `${safeTitle}.mp4`),
-          { caption: captionLines.join('\n'), parse_mode: 'HTML' }
-        );
+      const cached = cacheKey ? getCachedFile(cacheKey) : undefined;
+      if (cached) {
+        try {
+          await sendMedia(ctx, lang, {
+            type, file: cached.file_id, video, quality, duration,
+            fileSize: cached.file_size, abr: cached.bitrate_kbps,
+          });
+          hitCachedFile(cacheKey);
+          fileSize = cached.file_size;
+          fromCache = true;
+        } catch (e) {
+          // 400 = Telegram doesn't accept this file_id any more (e.g. bot token
+          // changed): forget it and fall through to a normal download.
+          if (e.error_code !== 400) throw e;
+          console.error(`[cache] ${cacheKey} rejected, downloading again:`, e.description);
+          deleteCachedFile(cacheKey);
+        }
       }
-      record(video, { status: 'ok', fileSize, durationMs: Date.now() - startedAt });
+
+      if (!fromCache) {
+        let abr = null;
+        if (type === 'audio') {
+          ({ outputPath, abr } = await downloadAudioOnly(url));
+        } else {
+          outputPath = await downloadVideoAudio(url, quality);
+        }
+        ({ size: fileSize } = await stat(outputPath));
+        const ext = type === 'audio' ? 'mp3' : 'mp4';
+        const sent = await sendMedia(ctx, lang, {
+          type, file: new InputFile(createReadStream(outputPath), `${safeTitle}.${ext}`),
+          video, quality, duration, fileSize, abr,
+        });
+        const media = sent.audio ?? sent.document ?? sent.video;
+        if (cacheKey && media?.file_id) {
+          saveCachedFile({
+            key: cacheKey,
+            fileId: media.file_id,
+            fileUniqueId: media.file_unique_id,
+            fileSize,
+            bitrateKbps: abr ? Math.round(abr) : null,
+            title,
+          });
+        }
+      }
+      record(video, { status: 'ok', fileSize, fromCache, durationMs: Date.now() - startedAt });
     } catch (error) {
       errorSize += 1;
       console.error(error);

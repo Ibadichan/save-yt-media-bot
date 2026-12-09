@@ -55,14 +55,14 @@ function retention(now) {
 
 function downloadCounts(since) {
   const rows = db.prepare(`
-    SELECT type, status, COUNT(*) AS n
+    SELECT type, status, from_cache, COUNT(*) AS n
     FROM downloads
     WHERE created_at >= ?
-    GROUP BY type, status
+    GROUP BY type, status, from_cache
   `).all(since);
 
-  const c = { links: 0, linkErrors: 0, ok: 0, errors: 0, rejected: 0, video: 0, audio: 0 };
-  for (const { type, status, n } of rows) {
+  const c = { links: 0, linkErrors: 0, ok: 0, cached: 0, errors: 0, rejected: 0, video: 0, audio: 0 };
+  for (const { type, status, from_cache, n } of rows) {
     if (type === 'info') {
       c.links += n;
       if (status === 'error') c.linkErrors += n;
@@ -70,6 +70,7 @@ function downloadCounts(since) {
     }
     if (status === 'ok') {
       c.ok += n;
+      if (from_cache) c.cached += n;
       if (type === 'video') c.video += n;
       if (type === 'audio') c.audio += n;
     } else if (status === 'error') {
@@ -187,6 +188,7 @@ export function buildStatsText(now = Date.now()) {
   const qualities = topBy(`CASE WHEN type = 'audio' THEN 'audio' ELSE COALESCE(quality, 'best') END`, now - 7 * DAY, 8);
   const errors = topErrors(now - 7 * DAY, 5);
   const s = starsStats(now);
+  const cache = db.prepare('SELECT COUNT(*) AS files, COALESCE(SUM(hits), 0) AS hits FROM file_cache').get();
 
   let dbSize = null;
   try { dbSize = statSync(DB_PATH).size; } catch {}
@@ -204,6 +206,7 @@ export function buildStatsText(now = Date.now()) {
     '<b>24ч / 7д</b>',
     `🔗 Ссылок: ${d1.links} / ${d7.links}, из них ошибок до выбора качества: ${d1.linkErrors} / ${d7.linkErrors}`,
     `⬇️ Скачано: ${d1.ok} / ${d7.ok} (видео ${d7.video}, аудио ${d7.audio} за 7д)`,
+    `⚡ Из кэша: ${d1.cached} (${pct(d1.cached, d1.ok)}) / ${d7.cached} (${pct(d7.cached, d7.ok)}) · файлов в кэше ${cache.files}`,
     `❌ Ошибки скачивания: ${d1.errors} (${pct(d1.errors, d1.ok + d1.errors)}) / ${d7.errors} (${pct(d7.errors, d7.ok + d7.errors)})`,
     `🚫 Отклонено (длина/размер): ${d1.rejected} / ${d7.rejected}`,
     '',

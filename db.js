@@ -63,6 +63,21 @@ const MIGRATIONS = [
   );
   CREATE INDEX payments_created_at ON payments(created_at);
   `,
+  // v2: Telegram file_id cache — resend a file someone already downloaded
+  // instead of downloading it again.
+  `
+  CREATE TABLE file_cache (
+    key            TEXT PRIMARY KEY,      -- platform:video_id:type:quality, e.g. youtube:jNQXAC9IVRw:video:720p
+    file_id        TEXT NOT NULL,
+    file_unique_id TEXT,
+    file_size      INTEGER,
+    bitrate_kbps   INTEGER,               -- audio only, for the caption
+    title          TEXT,
+    hits           INTEGER NOT NULL DEFAULT 0,
+    created_at     INTEGER NOT NULL,
+    last_hit_at    INTEGER
+  );
+  `,
 ];
 
 function migrate() {
@@ -138,17 +153,17 @@ export const addDownloads = safe((userId, n) => {
 
 const insertDownloadStmt = db.prepare(`
   INSERT INTO downloads
-    (user_id, url, platform, video_id, type, quality, status, error, file_size, duration_ms, created_at)
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    (user_id, url, platform, video_id, type, quality, status, error, file_size, from_cache, duration_ms, created_at)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `);
 
 export const recordDownload = safe(({
   userId, url, platform, videoId = null, type, quality = null,
-  status, error = null, fileSize = null, durationMs = null,
+  status, error = null, fileSize = null, fromCache = false, durationMs = null,
 }) => {
   insertDownloadStmt.run(
     userId, url, platform, videoId, type, quality,
-    status, error, fileSize, durationMs, Date.now(),
+    status, error, fileSize, fromCache ? 1 : 0, durationMs, Date.now(),
   );
 });
 
@@ -159,4 +174,40 @@ const insertPaymentStmt = db.prepare(`
 
 export const recordPayment = safe(({ userId, kind, amountStars, chargeId, payload = null }) => {
   insertPaymentStmt.run(userId, kind, amountStars, chargeId, payload, Date.now());
+});
+
+// Only the file_id lives here; the file itself is stored on Telegram's servers
+// (our local Bot API just relays the upload). A file_id belongs to the bot, not
+// to the token or the Bot API server: a regenerated token or switching back to
+// api.telegram.org keeps it valid. If one ever stops working, processMedia
+// drops the entry and downloads again, so the cache heals itself.
+const getCachedFileStmt = db.prepare('SELECT * FROM file_cache WHERE key = ?');
+
+export const getCachedFile = safe((key) => getCachedFileStmt.get(key));
+
+const saveCachedFileStmt = db.prepare(`
+  INSERT INTO file_cache (key, file_id, file_unique_id, file_size, bitrate_kbps, title, created_at)
+  VALUES (?, ?, ?, ?, ?, ?, ?)
+  ON CONFLICT(key) DO UPDATE SET
+    file_id        = excluded.file_id,
+    file_unique_id = excluded.file_unique_id,
+    file_size      = excluded.file_size,
+    bitrate_kbps   = excluded.bitrate_kbps,
+    title          = excluded.title
+`);
+
+export const saveCachedFile = safe(({ key, fileId, fileUniqueId = null, fileSize = null, bitrateKbps = null, title = null }) => {
+  saveCachedFileStmt.run(key, fileId, fileUniqueId, fileSize, bitrateKbps, title, Date.now());
+});
+
+const hitCachedFileStmt = db.prepare('UPDATE file_cache SET hits = hits + 1, last_hit_at = ? WHERE key = ?');
+
+export const hitCachedFile = safe((key) => {
+  hitCachedFileStmt.run(Date.now(), key);
+});
+
+const deleteCachedFileStmt = db.prepare('DELETE FROM file_cache WHERE key = ?');
+
+export const deleteCachedFile = safe((key) => {
+  deleteCachedFileStmt.run(key);
 });
