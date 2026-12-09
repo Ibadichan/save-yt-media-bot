@@ -1,7 +1,7 @@
 export function isYouTubeUrl(url) {
   try {
     const { hostname } = new URL(url);
-    return ['youtube.com', 'www.youtube.com', 'm.youtube.com', 'youtu.be'].includes(hostname);
+    return ['youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com', 'youtu.be'].includes(hostname);
   } catch {
     return false;
   }

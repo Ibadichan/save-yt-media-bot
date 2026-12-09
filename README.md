@@ -17,6 +17,10 @@ Node.js бот             (Docker-контейнер, порт 3000)
 - Бот стартует только после того как Bot API прошёл healthcheck (`depends_on: condition: service_healthy`)
 - Третий контейнер `bgutil-provider` генерирует PO Token для yt-dlp (обход бот-детекта YouTube), не требует
   доступа снаружи, общается с ботом только по внутренней Docker-сети
+- Четвёртый контейнер `warp` — бесплатный туннель Cloudflare WARP, отдаёт SOCKS5-прокси на `warp:1080`.
+  YouTube блокирует IP датацентра VPS, а IP Cloudflare обычно пропускает. Через WARP ходят **только
+  YouTube-запросы** (`YTDLP_PROXY` задан в `docker-compose.yml`), TikTok и остальные — напрямую.
+  Порт наружу не открыт намеренно, иначе это открытый прокси для всего интернета
 
 ## Структура на VPS
 
@@ -31,6 +35,7 @@ Node.js бот             (Docker-контейнер, порт 3000)
     cookies.txt
     bot-files/               ← файлы Telegram Bot API (volume)
     logs/                    ← логи бота (volume)
+    warp/                    ← регистрация WARP (volume, создаётся сама)
 ```
 
 ## Переменные окружения
@@ -53,8 +58,8 @@ BOT_USERNAME=           # username бота без @
 MAX_VIDEO_DURATION_MIN= # максимальная длина видео в минутах
 BGUTIL_PROVIDER_URL=    # только прод: http://bgutil-provider:4416
                         # PO Token провайдер для yt-dlp (обход "Sign in to confirm you're not a bot")
-YTDLP_PROXY=            # резидентный прокси для yt-dlp, вида http://user:pass@host:port
-                        # VPS-датацентр-IP палится YouTube — прокси отдаёт запросы с residential IP
+YTDLP_PROXY=            # прокси для YouTube-запросов yt-dlp. В проде уже задан в docker-compose.yml
+                        # (socks5://warp:1080), в .env.production.local не нужен
 ```
 
 ## Локальная разработка
@@ -101,8 +106,9 @@ docker compose up -d bot
 # С локальной машины:
 scp cookies.txt deployer@89.167.118.114:/home/deployer/data/cookies.txt
 
-# cookies.txt монтируется как volume — перезапуск не нужен.
-# Если хочешь убедиться что подхватилось:
+# Перезапуск обязателен: бот копирует cookies.txt во временный файл один раз
+# при старте (yt-dlp перезаписывает cookie-файл, а оригинал должен оставаться нетронутым),
+# поэтому новый файл без рестарта не подхватится.
 docker compose restart bot
 ```
 
@@ -119,13 +125,40 @@ docker compose up -d bot
 
 ### Обновить yt-dlp (ошибка "Requested format is not available")
 
-YouTube часто меняет формат отдачи, и yt-dlp регулярно устаревает. Обычная пересборка
-не поможет — Docker кэширует слой с `pip3 install yt-dlp`, если строчка в Dockerfile не
-менялась. Нужен `--no-cache`:
+YouTube часто ломает yt-dlp, и фиксы первыми выходят в nightly-сборках. Поэтому
+`entrypoint.sh` при **каждом старте контейнера** ставит свежий nightly yt-dlp — пересобирать
+образ не нужно, достаточно перезапуска:
 
 ```bash
-cd /home/deployer/tiktok-zoomer-ok-bot
-docker compose build --no-cache bot
+docker compose restart bot
+docker compose logs bot | grep "yt-dlp version"
+```
+
+Чтобы обновлялся сам, можно перезапускать бота каждую ночь (`crontab -e` у deployer):
+
+```
+0 4 * * * docker restart tiktok-zoomer-ok-bot
+```
+
+Плагин `bgutil-ytdlp-pot-provider` намеренно **не** обновляется автоматически: его версия
+должна совпадать с образом `bgutil-provider`. Чтобы обновить — поменять версию в двух местах
+(`BGUTIL_VERSION` в `Dockerfile` и тег образа в `docker-compose.yml`) и пересобрать.
+
+### WARP (прокси для YouTube)
+
+```bash
+# Проверить, что YouTube отдаёт видео через WARP — должно напечатать название ролика
+docker compose exec bot yt-dlp -4 --proxy socks5://warp:1080 --cookies /tmp/yt-dlp-cookies.txt \
+  --extractor-args "youtubepot-bgutilhttp:base_url=http://bgutil-provider:4416" \
+  --print title "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+
+# Если YouTube забанил IP WARP — перерегистрироваться (может выдать другой IP)
+docker compose stop warp
+sudo rm -rf /home/deployer/data/warp
+docker compose up -d warp
+docker compose restart bot
+
+# Отключить WARP — закомментировать YTDLP_PROXY в docker-compose.yml и:
 docker compose up -d bot
 ```
 

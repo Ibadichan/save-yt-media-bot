@@ -4,6 +4,9 @@ services:
     container_name: tiktok-zoomer-ok-bot
     restart: unless-stopped
     env_file: ../data/.env.production.local
+    environment:
+      # YouTube blocks the VPS's datacenter IP; Cloudflare's WARP IPs usually pass.
+      YTDLP_PROXY: socks5://warp:1080
     ports:
       - "127.0.0.1:3000:3000"
     volumes:
@@ -14,13 +17,39 @@ services:
         condition: service_started
       bgutil-provider:
         condition: service_started
+      warp:
+        condition: service_started
     networks:
       - bot-network
 
   bgutil-provider:
-    image: brainicism/bgutil-ytdlp-pot-provider
+    # Must match BGUTIL_VERSION in the Dockerfile (yt-dlp plugin version).
+    image: brainicism/bgutil-ytdlp-pot-provider:2.0.2
     container_name: bgutil-provider
     restart: unless-stopped
+    networks:
+      - bot-network
+
+  # Free Cloudflare WARP tunnel exposed as a SOCKS5/HTTP proxy on warp:1080.
+  # No published ports on purpose: an open proxy on the VPS's public IP would
+  # get abused within hours. Only containers on bot-network can reach it.
+  warp:
+    image: caomingjun/warp:latest
+    container_name: warp
+    restart: unless-stopped
+    device_cgroup_rules:
+      - 'c 10:200 rwm'
+    environment:
+      - WARP_SLEEP=2
+    cap_add:
+      - MKNOD
+      - AUDIT_WRITE
+      - NET_ADMIN
+    sysctls:
+      - net.ipv6.conf.all.disable_ipv6=0
+      - net.ipv4.conf.all.src_valid_mark=1
+    volumes:
+      - ../data/warp:/var/lib/cloudflare-warp
     networks:
       - bot-network
 

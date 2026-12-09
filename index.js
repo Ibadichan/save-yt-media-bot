@@ -60,7 +60,9 @@ if (existsSync(COOKIES_SOURCE_FILE)) {
 }
 
 function buildYtdlpArgs(extraArgs = [], url = null) {
-  const args = ['--no-check-certificates', '--js-runtimes', `node:${process.execPath}`, '--remote-components', 'ejs:github'];
+  // --force-ipv4: YouTube scores IPv6 per /64, so a noisy neighbour in the VPS
+  // provider's shared range gets us flagged too.
+  const args = ['--force-ipv4', '--no-check-certificates', '--js-runtimes', `node:${process.execPath}`, '--remote-components', 'ejs:github'];
   if (FFMPEG_PATH && FFMPEG_PATH !== 'ffmpeg') {
     args.push('--ffmpeg-location', FFMPEG_PATH);
   }
@@ -70,9 +72,9 @@ function buildYtdlpArgs(extraArgs = [], url = null) {
   if (BGUTIL_PROVIDER_URL) {
     args.push('--extractor-args', `youtubepot-bgutilhttp:base_url=${BGUTIL_PROVIDER_URL}`);
   }
-  // YTDLP_PROXY works around YouTube blocking the VPS's datacenter IP —
-  // other platforms don't have that problem, and the residential proxy
-  // has occasionally reset connections to them, so scope it to YouTube only.
+  // YTDLP_PROXY (Cloudflare WARP in production) works around YouTube blocking the
+  // VPS's datacenter IP. Other platforms don't block it, so they go direct and
+  // don't depend on the tunnel being up.
   if (YTDLP_PROXY && url && isYouTubeUrl(url)) {
     args.push('--proxy', YTDLP_PROXY);
   }
@@ -670,9 +672,11 @@ bot.on('message', async (ctx) => {
       sizeByQuality = Object.fromEntries(
         [...qualityLabels, 'best'].map(q => [q, estimateVideoSize(info, q)])
       );
-      // Normalise YouTube URLs to canonical form; keep other URLs as-is
+      // Normalise YouTube URLs to canonical form; keep other URLs as-is.
+      // info.id comes from yt-dlp, so it also covers /live/, /embed/ and other
+      // URL shapes extractVideoId doesn't parse.
       const canonicalUrl = isYouTubeUrl(url)
-        ? `https://www.youtube.com/watch?v=${extractVideoId(url)}`
+        ? `https://www.youtube.com/watch?v=${info.id ?? extractVideoId(url)}`
         : url;
       videos.push({ url: canonicalUrl, title, uploader: info.uploader ?? info.channel ?? null });
       caption = `<b>${escapeHtml(title)}</b>`;
