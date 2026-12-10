@@ -107,6 +107,32 @@ docker compose up -d bot
 
 ### Обновить cookies.txt
 
+Симптом: «Sign in to confirm you're not a bot» на YouTube-ссылках. Сначала понять причину (заблокирован
+адрес WARP или протухли cookies) — см. ROADMAP, раздел 2.
+
+**Как выгрузить cookies YouTube, чтобы жили дольше** (способ из инструкции yt-dlp — браузер не должен
+больше трогать выгруженную сессию):
+
+1. Новое окно **инкогнито** → войти в **отдельный Google-аккаунт бота** (не личный).
+2. В этой же вкладке открыть только `https://www.youtube.com/robots.txt`.
+3. Выгрузить cookies расширением «Get cookies.txt LOCALLY» (разрешить ему работу в инкогнито).
+4. **Сразу закрыть окно** и больше не заходить в этот аккаунт в браузере.
+
+Склеить с остальными cookies (строки TikTok и других сайтов остаются как были):
+
+```bash
+{
+  echo "# Netscape HTTP Cookie File"
+  echo "# https://curl.haxx.se/rfc/cookie_spec.html"
+  echo "# This is a generated file! Do not edit."
+  echo
+  grep -v '^#' www.youtube.com_cookies.txt | grep -v '^$'
+  grep -v '^#' cookies.txt | grep -v '^$' | grep -Ev '(^|\.)youtube\.com|(^|\.)google\.com'
+} > cookies.txt.new
+mv cookies.txt.new cookies.txt
+rm www.youtube.com_cookies.txt
+```
+
 ```bash
 # С локальной машины:
 scp cookies.txt deployer@89.167.118.114:/home/deployer/data/cookies.txt
