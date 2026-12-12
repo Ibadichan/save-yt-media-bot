@@ -183,11 +183,25 @@ function estimateVideoSize(info, qualityLabel) {
 // Telegram fetches photo URLs itself and only reliably accepts JPEG/PNG; yt-dlp's
 // top pick is often WebP (i.ytimg.com/vi_webp/...), which Telegram rejects with
 // "wrong type of the web page content". info.thumbnails is sorted worst-to-best.
-function getBestThumbnailUrl(info) {
-  const jpegOrPng = (info.thumbnails ?? [])
+//
+// For YouTube, yt-dlp also lists sizes guessed from the URL pattern without
+// checking them: maxresdefault.jpg / hq720.jpg are 404 for videos without an HD
+// thumbnail, and Telegram fails with "failed to get HTTP URL content". So the
+// best few are checked at once (HEAD, ~0.1-0.2 s) and the best one that exists
+// wins. If none answers (a CDN that refuses HEAD), the best is used unchecked,
+// as before; replyWithOptionalPhoto still falls back to text.
+const THUMBNAIL_CANDIDATES = 4;
+
+async function getBestThumbnailUrl(info) {
+  const candidates = (info.thumbnails ?? [])
     .filter((t) => t.url && /\.(jpe?g|png)(\?|$)/i.test(t.url))
-    .at(-1);
-  return jpegOrPng?.url ?? info.thumbnail ?? null;
+    .map((t) => t.url)
+    .reverse()
+    .slice(0, THUMBNAIL_CANDIDATES);
+  const exists = await Promise.all(candidates.map((url) =>
+    fetch(url, { method: 'HEAD', signal: AbortSignal.timeout(3000) })
+      .then((res) => res.ok, () => false)));
+  return candidates[exists.indexOf(true)] ?? candidates[0] ?? info.thumbnail ?? null;
 }
 
 // A thumbnail is decoration: if Telegram can't use it, send the same message as text
@@ -847,7 +861,12 @@ bot.on('message:successful_payment', async (ctx) => {
   await ctx.reply(translations[lang].donate.stars_thanks);
 });
 
-const MAX_LINKS_PER_MESSAGE = 5;
+// 5 → 20 on 2026-12-12: a real message had 17 links. Not more: lookups run one
+// after another (~9 s per YouTube link), every link is its own card, and a burst
+// of YouTube requests through the one shared WARP IP risks a bot check for
+// everyone. Long lists are meant to become one playlist-style card (ROADMAP,
+// playlist rework).
+const MAX_LINKS_PER_MESSAGE = 20;
 
 // Links as Telegram itself marked them up (entities), so "look at https://…",
 // several links in one message and hidden text links all work. Falls back to
@@ -928,7 +947,7 @@ async function handleLink(ctx, url, { showUrlInErrors }) {
         const info = await getVideoInfo(videos[0].url);
         qualityLabels = getQualityLabels(info);
         audioAvailable = hasAudioTrack(info);
-        thumbnailUrl = getBestThumbnailUrl(info);
+        thumbnailUrl = await getBestThumbnailUrl(info);
       }
 
       caption = `📋 <b>${escapeHtml(playlist.title ?? 'Playlist')}</b>`;
@@ -939,7 +958,7 @@ async function handleLink(ctx, url, { showUrlInErrors }) {
       duration = info.duration ?? null;
       qualityLabels = getQualityLabels(info);
       audioAvailable = hasAudioTrack(info);
-      thumbnailUrl = getBestThumbnailUrl(info);
+      thumbnailUrl = await getBestThumbnailUrl(info);
       sizeByQuality = Object.fromEntries(
         [...qualityLabels, 'best'].map(q => [q, estimateVideoSize(info, q)])
       );
@@ -1043,7 +1062,7 @@ bot.on('message', async (ctx) => {
 
   const urls = allUrls.slice(0, MAX_LINKS_PER_MESSAGE);
   if (allUrls.length > urls.length) {
-    await ctx.reply(translations[lang].errors.too_many_links(MAX_LINKS_PER_MESSAGE));
+    await ctx.reply(translations[lang].errors.too_many_links(MAX_LINKS_PER_MESSAGE, allUrls.length));
   }
 
   const status = translations[lang].status;

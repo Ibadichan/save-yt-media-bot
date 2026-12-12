@@ -33,7 +33,7 @@ const translations = {
       file_too_large:
         "The file is too large for Telegram (max 2 GB). Try a lower quality.",
       video_too_long: (maxMin, videoMin) => `This video is too long (${enHM(videoMin)}): I download videos up to ${enHM(maxMin)}.`,
-      too_many_links: (n) => `Only the first ${n} links will be processed.`,
+      too_many_links: (max, found) => `Found ${found} links — I'll process the first ${max}. Send the rest in another message.`,
       download_timeout: "Download took too long and was stopped. Try a lower quality or audio only.",
       lookup_timeout: "The site is taking too long to respond. Try sending the link again in a minute.",
       youtube_blocked: "YouTube is temporarily restricting the bot. Try again in an hour — TikTok and other sites still work.",
@@ -118,7 +118,7 @@ const translations = {
       file_too_large:
         "Файл слишком большой для Telegram (макс. 2 ГБ). Попробуй качество ниже.",
       video_too_long: (maxMin, videoMin) => `Видео слишком длинное (${ruHM(videoMin)}): видео скачиваю до ${ruHM(maxMin)}.`,
-      too_many_links: (n) => `Обработаю только первые ${n} ссылок.`,
+      too_many_links: (max, found) => `Нашёл ссылок: ${found} — обработаю первые ${max}. Остальные пришли отдельным сообщением.`,
       download_timeout: "Скачивание заняло слишком много времени и было остановлено. Попробуй качество пониже или только аудио.",
       lookup_timeout: "Сайт слишком долго не отвечает. Попробуй отправить ссылку ещё раз через минуту.",
       youtube_blocked: "YouTube временно ограничил бота. Попробуй через час — TikTok и другие сайты работают.",
