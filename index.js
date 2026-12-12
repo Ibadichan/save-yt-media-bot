@@ -46,9 +46,15 @@ const ADMIN_IDS = new Set(
 );
 const isAdmin = (userId) => ADMIN_IDS.has(String(userId));
 
+// Video only: audio of any length is fine. Empty = no limit. Set to 180 on
+// 2026-12-12 (was 60, from the cloud Bot API days with its 50 MB cap): the real
+// guard now is the 2 GB size check, this one just cuts off multi-hour streams
+// whose size yt-dlp can't estimate before a long download.
 const MAX_VIDEO_DURATION_SEC = process.env.MAX_VIDEO_DURATION_MIN
   ? Number(process.env.MAX_VIDEO_DURATION_MIN) * 60
   : null;
+const MAX_VIDEO_DURATION_MIN = MAX_VIDEO_DURATION_SEC && Math.round(MAX_VIDEO_DURATION_SEC / 60);
+const isTooLongForVideo = (duration) => Boolean(MAX_VIDEO_DURATION_SEC && duration && duration > MAX_VIDEO_DURATION_SEC);
 
 const WALLETS = {
   BTC:        '1KgxUoCK87hPrLVDXYwpQzZqS6Mus7D6N8',
@@ -156,8 +162,8 @@ function hasAudioTrack(info) {
 
 const MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB — Telegram local Bot API limit
 
-// An hour-long 1080p video through WARP doesn't fit in 10 minutes;
-// MAX_VIDEO_DURATION_MIN (60) is the real cap on how long a download can get.
+// An hour-long 1080p video through WARP doesn't fit in 10 minutes. With ~3-5 MB/s
+// through WARP (2026-12), a file at the 2 GB cap takes ~10 min, so 30 leaves room.
 const DOWNLOAD_TIMEOUT_MS = 30 * 60_000;
 
 function estimateVideoSize(info, qualityLabel) {
@@ -518,11 +524,11 @@ async function processMedia(ctx, token, entry, quality, type = 'video+audio', so
     }
   }
 
-  if (type !== 'audio' && MAX_VIDEO_DURATION_SEC && duration && duration > MAX_VIDEO_DURATION_SEC) {
-    const maxMin = Math.round(MAX_VIDEO_DURATION_SEC / 60);
-    const durationMin = Math.ceil(duration / 60);
+  // Cards for too-long videos have no video buttons (see handleLink); this is for
+  // cards made before that, or with a different limit.
+  if (type !== 'audio' && isTooLongForVideo(duration)) {
     record(videoList[0], { status: 'rejected', error: 'video_too_long' });
-    await ctx.reply(`${translations[lang].errors.video_too_long} ${maxMin} min (video: ${durationMin} min)`);
+    await ctx.reply(translations[lang].errors.video_too_long(MAX_VIDEO_DURATION_MIN, Math.ceil(duration / 60)));
     return;
   }
 
@@ -668,10 +674,15 @@ function chunkRows(buttons) {
 // Cached (⚡) options go first, on their own row, and aren't repeated below;
 // the rest of the keyboard is laid out exactly as without a cache.
 // Buttons carry the card's token: dl:<token>:<quality | audio | best | more>.
-function buildQualityKeyboard(lang, token, qualityLabels, audioAvailable, showAll = false, cached = NO_CACHE) {
+function buildQualityKeyboard(lang, token, qualityLabels, audioAvailable, showAll = false, cached = NO_CACHE, videoAllowed = true) {
   const options = translations[lang].quality_select.options;
   const btn = (text, value) => InlineKeyboard.text(text, `dl:${token}:${value}`);
   const rows = [];
+
+  if (!videoAllowed) {
+    if (audioAvailable) rows.push([btn(cached.audio ? options.audio_instant : options.audio, 'audio')]);
+    return InlineKeyboard.from(rows);
+  }
 
   const instant = [];
   if (qualityLabels.length === 0 && cached.qualities.includes('best')) instant.push(btn(`⚡ ${options.best}`, 'best'));
@@ -716,7 +727,7 @@ bot.callbackQuery(/^dl:/, async (ctx) => {
   const [, token, value] = match;
 
   if (value === 'more') {
-    const keyboard = buildQualityKeyboard(lang, token, entry.qualityLabels, entry.audioAvailable, true, entry.cached);
+    const keyboard = buildQualityKeyboard(lang, token, entry.qualityLabels, entry.audioAvailable, true, entry.cached, !isTooLongForVideo(entry.duration));
     await ctx.editMessageReplyMarkup({ reply_markup: keyboard }).catch((e) => {
       if (e.error_code !== 400) throw e;
     });
@@ -950,7 +961,27 @@ async function handleLink(ctx, url, { showUrlInErrors }) {
     recordLookup({ status: 'ok' });
     if (isYouTubeUrl(url)) logYoutubeOk();
 
-    const cached = isYouTubePlaylist(url) ? NO_CACHE : findCachedOptions(videos[0], qualityLabels);
+    // Too long for video: offer only audio, rather than video buttons that would
+    // refuse on tap. One 'rejected' row so /stats still shows how often the limit bites.
+    const videoAllowed = !isTooLongForVideo(duration);
+    if (!videoAllowed) {
+      const durationMin = Math.ceil(duration / 60);
+      recordDownload({
+        userId, url: videos[0].url, platform: getPlatform(url), videoId: lookupVideoId,
+        type: 'video', status: 'rejected', error: 'video_too_long',
+      });
+      if (!audioAvailable) {
+        const where = showUrlInErrors ? `🔗 ${url}\n` : '';
+        await ctx.reply(`${where}${translations[lang].errors.video_too_long(MAX_VIDEO_DURATION_MIN, durationMin)}`, {
+          link_preview_options: { is_disabled: true },
+        });
+        return;
+      }
+      caption += `\n\n${translations[lang].quality_select.audio_only_too_long(MAX_VIDEO_DURATION_MIN, durationMin)}`;
+    }
+
+    const found = isYouTubePlaylist(url) ? NO_CACHE : findCachedOptions(videos[0], qualityLabels);
+    const cached = videoAllowed ? found : { ...NO_CACHE, audio: found.audio };
     if (hasCachedOptions(cached)) {
       caption += `\n\n<i>${translations[lang].quality_select.instant_hint}</i>`;
     }
@@ -958,7 +989,7 @@ async function handleLink(ctx, url, { showUrlInErrors }) {
     const token = randomBytes(6).toString('base64url');
     saveCard(token, userId, { videos, thumbnailUrl, qualityLabels, audioAvailable, duration, sizeByQuality, cached });
 
-    const keyboard = buildQualityKeyboard(lang, token, qualityLabels, audioAvailable, false, cached);
+    const keyboard = buildQualityKeyboard(lang, token, qualityLabels, audioAvailable, false, cached, videoAllowed);
     await replyWithOptionalPhoto(ctx, thumbnailUrl, caption, { parse_mode: 'HTML', reply_markup: keyboard });
   } catch (error) {
     console.error(error);

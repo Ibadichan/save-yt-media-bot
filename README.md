@@ -57,7 +57,7 @@ TELEGRAM_WEBHOOK_URL=   # локально: https://api-telegram.duckdns.org
 ADMIN_ID=               # Telegram user ID администратора (можно несколько через запятую) — доступ к /stats
 ERROR_LOG_CHAT_ID=      # только прод: id группы для лога ошибок (узнать: добавить бота в группу, отправить /chatid); пусто → в личку ADMIN_ID
 BOT_USERNAME=           # username бота без @
-MAX_VIDEO_DURATION_MIN= # максимальная длина видео в минутах
+MAX_VIDEO_DURATION_MIN= # лимит длины для видео в минутах (прод: 180); аудио не ограничено; пусто — без лимита
 BGUTIL_PROVIDER_URL=    # только прод: http://bgutil-provider:4416
                         # PO Token провайдер для yt-dlp (обход "Sign in to confirm you're not a bot")
 YTDLP_PROXY=            # прокси для YouTube-запросов yt-dlp. В проде уже задан в docker-compose.yml

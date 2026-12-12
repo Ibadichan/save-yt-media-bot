@@ -1,3 +1,13 @@
+// Minutes as "3 h 25 min" / "3 ч 25 мин".
+const hoursMinutes = (min, h, m) => {
+  const hours = Math.floor(min / 60);
+  const rest = min % 60;
+  if (hours === 0) return `${rest} ${m}`;
+  return rest === 0 ? `${hours} ${h}` : `${hours} ${h} ${rest} ${m}`;
+};
+const enHM = (min) => hoursMinutes(min, 'h', 'min');
+const ruHM = (min) => hoursMinutes(min, 'ч', 'мин');
+
 const translations = {
   en: {
     greeting: (username) =>
@@ -22,7 +32,7 @@ const translations = {
       session_expired: "Session expired. Please send the link again.",
       file_too_large:
         "The file is too large for Telegram (max 2 GB). Try a lower quality.",
-      video_too_long: "Video is too long. Max allowed duration:",
+      video_too_long: (maxMin, videoMin) => `This video is too long (${enHM(videoMin)}): I download videos up to ${enHM(maxMin)}.`,
       too_many_links: (n) => `Only the first ${n} links will be processed.`,
       download_timeout: "Download took too long and was stopped. Try a lower quality or audio only.",
       lookup_timeout: "The site is taking too long to respond. Try sending the link again in a minute.",
@@ -39,6 +49,7 @@ const translations = {
         audio_instant: "⚡ Audio",
       },
       instant_hint: "⚡ — already saved, arrives instantly",
+      audio_only_too_long: (maxMin, videoMin) => `⏱ The video is ${enHM(videoMin)} long — over the ${enHM(maxMin)} limit, so only audio is available.`,
     },
     donate: {
       label: "Support the project",
@@ -106,7 +117,7 @@ const translations = {
       session_expired: "Сессия устарела. Пожалуйста, отправь ссылку заново.",
       file_too_large:
         "Файл слишком большой для Telegram (макс. 2 ГБ). Попробуй качество ниже.",
-      video_too_long: "Видео слишком длинное. Максимальная длительность:",
+      video_too_long: (maxMin, videoMin) => `Видео слишком длинное (${ruHM(videoMin)}): видео скачиваю до ${ruHM(maxMin)}.`,
       too_many_links: (n) => `Обработаю только первые ${n} ссылок.`,
       download_timeout: "Скачивание заняло слишком много времени и было остановлено. Попробуй качество пониже или только аудио.",
       lookup_timeout: "Сайт слишком долго не отвечает. Попробуй отправить ссылку ещё раз через минуту.",
@@ -123,6 +134,7 @@ const translations = {
         audio_instant: "⚡ Аудио",
       },
       instant_hint: "⚡ — уже готово, придёт мгновенно",
+      audio_only_too_long: (maxMin, videoMin) => `⏱ Видео длится ${ruHM(videoMin)} — это больше лимита ${ruHM(maxMin)}, поэтому доступно только аудио.`,
     },
     donate: {
       label: "Поддержать проект",
