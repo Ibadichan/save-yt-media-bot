@@ -1,6 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'fs';
 import { dirname } from 'path';
+import { logError } from './error-log.js';
 
 export const DB_PATH = process.env.DB_PATH ?? 'bot.db';
 
@@ -118,6 +119,7 @@ function safe(fn) {
       return fn(...args);
     } catch (err) {
       console.error('[db]', err);
+      logError('база: запись статистики не прошла (скачивание не затронуто)', err);
       return undefined;
     }
   };

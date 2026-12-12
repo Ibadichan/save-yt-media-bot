@@ -71,11 +71,29 @@ export function errorBrief(error) {
     .at(-1)?.slice(0, 200) || `exit code ${error.code ?? '?'}`;
 }
 
+// Known kinds get their own user-facing text (translations errors.<kind>) and are
+// also what /stats groups by, so different wordings of one problem count as one.
+// Matched against the brief, which still has yt-dlp's "[extractor]" prefix: the
+// texts for these kinds talk about YouTube.
+const ERROR_PATTERNS = [
+  ['youtube_blocked', /\[youtube\].*Sign in to confirm you.re not a bot/],
+  ['video_unavailable', /\[youtube\].*Video unavailable/],
+];
+
+export function errorKind(error) {
+  if (error.error_code === 413) return 'file_too_large';
+  if (error.error_code === 429) return 'telegram_flood';
+  if (error.killed) return 'timeout';
+  const brief = errorBrief(error);
+  return ERROR_PATTERNS.find(([, re]) => re.test(brief))?.[0] ?? null;
+}
+
 // Same reason, stripped of the per-video parts so /stats can group by it:
 // "ERROR: [youtube] dQw4w9WgXcQ: Sign in to confirm..." -> "Sign in to confirm..."
 export function errorReason(error) {
+  const kind = errorKind(error);
+  if (kind) return kind;
   if (error.error_code) return `telegram ${error.error_code}: ${error.description ?? ''}`.slice(0, 200);
-  if (error.killed) return 'timeout';
   return errorBrief(error)
     .replace(/^ERROR:\s*/, '')
     .replace(/^\[[^\]]+\]\s*[^\s:]+:\s*/, '')

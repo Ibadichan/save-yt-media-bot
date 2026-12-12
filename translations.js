@@ -25,6 +25,10 @@ const translations = {
       video_too_long: "Video is too long. Max allowed duration:",
       too_many_links: (n) => `Only the first ${n} links will be processed.`,
       download_timeout: "Download took too long and was stopped. Try a lower quality or audio only.",
+      lookup_timeout: "The site is taking too long to respond. Try sending the link again in a minute.",
+      youtube_blocked: "YouTube is temporarily restricting the bot. Try again in an hour — TikTok and other sites still work.",
+      video_unavailable: "YouTube says this video is unavailable: removed, private or blocked by the copyright holder. If it opens on YouTube, try again later.",
+      telegram_flood: "Telegram paused sending: too many files in a row. Wait a minute and try again.",
     },
     quality_select: {
       label: "Select quality:",
@@ -105,6 +109,10 @@ const translations = {
       video_too_long: "Видео слишком длинное. Максимальная длительность:",
       too_many_links: (n) => `Обработаю только первые ${n} ссылок.`,
       download_timeout: "Скачивание заняло слишком много времени и было остановлено. Попробуй качество пониже или только аудио.",
+      lookup_timeout: "Сайт слишком долго не отвечает. Попробуй отправить ссылку ещё раз через минуту.",
+      youtube_blocked: "YouTube временно ограничил бота. Попробуй через час — TikTok и другие сайты работают.",
+      video_unavailable: "YouTube пишет, что видео недоступно: его удалили, скрыли или заблокировал правообладатель. Если на YouTube оно открывается — попробуй позже.",
+      telegram_flood: "Telegram временно ограничил отправку: слишком много файлов подряд. Подожди минуту и попробуй ещё раз.",
     },
     quality_select: {
       label: "Выберите качество:",

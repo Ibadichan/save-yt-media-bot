@@ -55,6 +55,7 @@ TELEGRAM_API_URL=       # локально: https://api-telegram.duckdns.org
 TELEGRAM_WEBHOOK_URL=   # локально: https://api-telegram.duckdns.org
                         # прод:     http://bot:3000
 ADMIN_ID=               # Telegram user ID администратора (можно несколько через запятую) — доступ к /stats
+ERROR_LOG_CHAT_ID=      # только прод: id группы для лога ошибок (узнать: добавить бота в группу, отправить /chatid); пусто → в личку ADMIN_ID
 BOT_USERNAME=           # username бота без @
 MAX_VIDEO_DURATION_MIN= # максимальная длина видео в минутах
 BGUTIL_PROVIDER_URL=    # только прод: http://bgutil-provider:4416

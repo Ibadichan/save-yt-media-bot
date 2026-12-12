@@ -11,7 +11,8 @@ import { Bot, InputFile, InlineKeyboard, webhookCallback } from 'grammy';
 import express from 'express';
 import { rateLimit } from 'express-rate-limit';
 import translations from './translations.js';
-import { isYouTubeUrl, isYouTubePlaylist, extractVideoId, getPlatform, errorBrief, errorReason } from './utils.js';
+import { isYouTubeUrl, isYouTubePlaylist, extractVideoId, getPlatform, errorBrief, errorReason, errorKind } from './utils.js';
+import { setErrorLogSender, logDownloadError, logError, logNow, logCrash, logYoutubeOk } from './error-log.js';
 import {
   touchUser, markBlocked, addDownloads, recordDownload, recordPayment,
   getCachedFile, saveCachedFile, hitCachedFile, deleteCachedFile,
@@ -191,6 +192,7 @@ async function replyWithOptionalPhoto(ctx, photoUrl, text, extra = {}) {
       return await ctx.replyWithPhoto(photoUrl, { ...extra, caption: text });
     } catch (e) {
       console.error('Failed to send thumbnail, falling back to text:', e.description ?? e.message);
+      logError('превью не отправилось, ответ без картинки', e, { level: 'warn' });
     }
   }
   return ctx.reply(text, extra);
@@ -302,6 +304,15 @@ async function downloadAudioOnly(url) {
 
 const awaitingStarsMap = new Map(); // Map<userId, true>
 
+// Plain-language text for known errors; anything else keeps yt-dlp's own last line,
+// which is still the most useful thing to show (and to paste into a bug report).
+function userErrorMessage(error, lang, { downloading }) {
+  const t = translations[lang];
+  const kind = errorKind(error);
+  if (kind === 'timeout') return downloading ? t.errors.download_timeout : t.errors.lookup_timeout;
+  return t.errors[kind] ?? `${t.status.error} (${errorBrief(error)})`;
+}
+
 function getLang(ctx) {
   return ctx.from?.language_code === 'ru' ? 'ru' : 'en';
 }
@@ -357,11 +368,46 @@ const bot = new Bot(TELEGRAM_TOKEN, {
   client: { apiRoot: TELEGRAM_API_URL },
 });
 
-bot.catch((err) => console.error('Unhandled bot error:', err));
+const userLabel = (ctx) => (ctx.from?.username ? `@${ctx.from.username}` : String(ctx.from?.id));
+
+bot.catch((err) => {
+  console.error('Unhandled bot error:', err);
+  logError(`необработанная ошибка в обработчике · ${err.ctx ? userLabel(err.ctx) : '?'}`, err.error ?? err);
+});
+
+// Error log chat (see error-log.js). Only in production: a local dev run
+// shouldn't post its experiments to the log.
+const ERROR_LOG_CHAT_ID = process.env.ERROR_LOG_CHAT_ID?.trim() || null;
+if (process.env.NODE_ENV === 'production') {
+  setErrorLogSender((text) => {
+    for (const chatId of ERROR_LOG_CHAT_ID ? [ERROR_LOG_CHAT_ID] : ADMIN_IDS) {
+      bot.api.sendMessage(chatId, text, { link_preview_options: { is_disabled: true } })
+        .catch((e) => console.error('Failed to send to error log:', e));
+    }
+  });
+  logNow('🟢 Бот запущен');
+}
 
 // A stray rejected promise shouldn't take the whole bot down: a crash kills
 // every download in progress.
-process.on('unhandledRejection', (err) => console.error('Unhandled rejection:', err));
+process.on('unhandledRejection', (err) => {
+  console.error('Unhandled rejection:', err);
+  logError('unhandledRejection', err);
+});
+
+// Node exits on these anyway; this only gets the reason into the log first.
+process.on('uncaughtException', (err) => {
+  console.error('Uncaught exception:', err);
+  logCrash(err);
+  setTimeout(() => process.exit(1), 3000);
+});
+
+// The log group is for the bot's own messages: only commands (/chatid, /stats)
+// get through, so e.g. the "bot was added" service message isn't read as a link.
+bot.use(async (ctx, next) => {
+  if (ERROR_LOG_CHAT_ID && String(ctx.chat?.id) === ERROR_LOG_CHAT_ID && !ctx.message?.text?.startsWith('/')) return;
+  return next();
+});
 
 // Any send to a private chat that comes back 403 means the user blocked the bot.
 bot.api.config.use(async (prev, method, payload, signal) => {
@@ -431,6 +477,14 @@ function sendMedia(ctx, lang, { type, file, video, quality, duration, fileSize, 
   return ctx.replyWithDocument(file, { caption: lines.join('\n'), parse_mode: 'HTML' });
 }
 
+// processMedia runs detached from the callback handler (so the webhook gets its
+// ack), which means bot.catch never sees what escapes it — e.g. the error reply
+// itself failing.
+function onProcessMediaError(ctx, e) {
+  console.error(e);
+  logError(`processMedia · ${userLabel(ctx)}`, e);
+}
+
 // entry is the card stored by the message handler (see saveCard); token
 // identifies it. The card stays usable after a rejection (too long / too
 // large) so the user can pick another option, and is deleted once the
@@ -483,6 +537,7 @@ async function processMedia(ctx, token, entry, quality, type = 'video+audio', so
       await ctx.api.deleteMessage(sourceMsg.chat.id, sourceMsg.message_id);
     } catch (e) {
       console.error('Failed to delete source message:', e);
+      logError('не удалилась карточка с кнопками', e, { level: 'warn' });
     }
 
     const loadingCaption = `⏳ ${translations[lang].status.downloading}`;
@@ -490,6 +545,7 @@ async function processMedia(ctx, token, entry, quality, type = 'video+audio', so
       infoMsg = await replyWithOptionalPhoto(ctx, thumbnailUrl, loadingCaption);
     } catch (e) {
       console.error('Failed to send loading message:', e);
+      logError('не отправилось «⏳ Загрузка…»', e, { level: 'warn' });
     }
   }
 
@@ -519,6 +575,7 @@ async function processMedia(ctx, token, entry, quality, type = 'video+audio', so
           // changed): forget it and fall through to a normal download.
           if (e.error_code !== 400) throw e;
           console.error(`[cache] ${cacheKey} rejected, downloading again:`, e.description);
+          logError(`кэш: Telegram отверг file_id ${cacheKey}, качаю заново`, e, { level: 'warn' });
           deleteCachedFile(cacheKey);
         }
       }
@@ -549,16 +606,13 @@ async function processMedia(ctx, token, entry, quality, type = 'video+audio', so
         }
       }
       record(video, { status: 'ok', fileSize, fromCache, durationMs: Date.now() - startedAt });
+      if (!fromCache && isYouTubeUrl(video.url)) logYoutubeOk();
     } catch (error) {
       errorSize += 1;
       console.error(error);
       record(video, { status: 'error', error: errorReason(error), fileSize, durationMs: Date.now() - startedAt });
-      const msg = error.error_code === 413
-        ? translations[lang].errors.file_too_large
-        : error.killed
-          ? translations[lang].errors.download_timeout
-          : `${translations[lang].status.error} (${errorBrief(error)})`;
-      await ctx.reply(msg);
+      logDownloadError(error, { user: userLabel(ctx), url: video.url, stage: dbType });
+      await ctx.reply(userErrorMessage(error, lang, { downloading: true }));
     } finally {
       if (outputPath) await unlink(outputPath).catch(() => {});
     }
@@ -571,6 +625,7 @@ async function processMedia(ctx, token, entry, quality, type = 'video+audio', so
       await ctx.api.deleteMessage(infoMsg.chat.id, infoMsg.message_id);
     } catch (e) {
       console.error('Failed to delete loading message:', e);
+      logError('не удалилось «⏳ Загрузка…»', e, { level: 'warn' });
     }
   }
 
@@ -670,9 +725,9 @@ bot.callbackQuery(/^dl:/, async (ctx) => {
 
   const sourceMsg = ctx.callbackQuery.message;
   if (value === 'audio') {
-    processMedia(ctx, token, entry, 'best', 'audio', sourceMsg).catch(console.error);
+    processMedia(ctx, token, entry, 'best', 'audio', sourceMsg).catch((e) => onProcessMediaError(ctx, e));
   } else {
-    processMedia(ctx, token, entry, value === 'best' ? null : value, 'video+audio', sourceMsg).catch(console.error);
+    processMedia(ctx, token, entry, value === 'best' ? null : value, 'video+audio', sourceMsg).catch((e) => onProcessMediaError(ctx, e));
   }
 });
 
@@ -697,6 +752,12 @@ bot.command('support', async (ctx) => {
 bot.command('stats', async (ctx, next) => {
   if (!isAdmin(ctx.from?.id)) return next();
   await ctx.reply(buildStatsText(), { parse_mode: 'HTML' });
+});
+
+// For setting ERROR_LOG_CHAT_ID: send /chatid in the log group.
+bot.command('chatid', async (ctx, next) => {
+  if (!isAdmin(ctx.from?.id)) return next();
+  await ctx.reply(`chat id: <code>${ctx.chat.id}</code>`, { parse_mode: 'HTML' });
 });
 
 bot.command('help', async (ctx) => {
@@ -887,6 +948,7 @@ async function handleLink(ctx, url, { showUrlInErrors }) {
     }
 
     recordLookup({ status: 'ok' });
+    if (isYouTubeUrl(url)) logYoutubeOk();
 
     const cached = isYouTubePlaylist(url) ? NO_CACHE : findCachedOptions(videos[0], qualityLabels);
     if (hasCachedOptions(cached)) {
@@ -901,8 +963,9 @@ async function handleLink(ctx, url, { showUrlInErrors }) {
   } catch (error) {
     console.error(error);
     if (!lookupRecorded) recordLookup({ status: 'error', error: errorReason(error) });
+    logDownloadError(error, { user: userLabel(ctx), url, stage: 'info' });
     const where = showUrlInErrors ? `🔗 ${url}\n` : '';
-    await ctx.reply(`${where}${translations[lang].status.error} (${errorBrief(error)})`, {
+    await ctx.reply(`${where}${userErrorMessage(error, lang, { downloading: false })}`, {
       link_preview_options: { is_disabled: true },
     });
   }
@@ -972,6 +1035,7 @@ async function setupWebhook() {
     console.log('Webhook set:', TELEGRAM_WEBHOOK_URL);
   } catch (err) {
     console.error('Failed to set webhook:', err);
+    logError('не удалось установить webhook — бот не получает сообщения', err);
   }
 }
 
